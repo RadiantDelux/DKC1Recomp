@@ -33,7 +33,11 @@ extern "C" {
 enum {
   kDkc1DisplayFlat = 0,
   kDkc1DisplayCrt = 1,
-  kDkc1DisplayCount = 2,
+  /* Single-pass filters drawn by the OpenGL presenter (Linux, Windows); see
+   * desktop_crt_shaders.h. The Metal presenter shows them flat. */
+  kDkc1DisplayLottes = 2,
+  kDkc1DisplayHyllian = 3,
+  kDkc1DisplayCount = 4,
 };
 
 enum {

@@ -171,7 +171,12 @@ bool Dkc1CrtDerive(const Dkc1CrtSettings *input, int viewport_width,
 }
 
 const char *Dkc1CrtDisplayName(int display) {
-  return display == kDkc1DisplayCrt ? "crt" : "flat";
+  switch (display) {
+    case kDkc1DisplayCrt: return "crt";
+    case kDkc1DisplayLottes: return "crt-lottes";
+    case kDkc1DisplayHyllian: return "crt-hyllian";
+    default: return "flat";
+  }
 }
 
 bool Dkc1CrtDisplayFromName(const char *name, int *display) {
@@ -183,6 +188,16 @@ bool Dkc1CrtDisplayFromName(const char *name, int *display) {
   if (strcmp(name, "crt") == 0 || strcmp(name, "tube") == 0 ||
       strcmp(name, "1") == 0) {
     *display = kDkc1DisplayCrt;
+    return true;
+  }
+  if (strcmp(name, "crt-lottes") == 0 || strcmp(name, "lottes") == 0 ||
+      strcmp(name, "2") == 0) {
+    *display = kDkc1DisplayLottes;
+    return true;
+  }
+  if (strcmp(name, "crt-hyllian") == 0 || strcmp(name, "hyllian") == 0 ||
+      strcmp(name, "3") == 0) {
+    *display = kDkc1DisplayHyllian;
     return true;
   }
   return false;

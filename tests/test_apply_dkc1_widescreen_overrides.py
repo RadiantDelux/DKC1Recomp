@@ -211,7 +211,7 @@ class WidescreenOverrideTests(unittest.TestCase):
                                  "Dkc1VideoObjectScannerCullSpan(0x140)"),
                              len(MODULE.SPAN_BLOCKS))
             self.assertEqual(combined.count(
-                                 "Dkc1VideoObjectScannerCullLeft(0x120)"),
+                                 "Dkc1VideoObjectScannerCullRight(0x120)"),
                              len(MODULE.PREFETCH_BLOCKS))
             self.assertEqual(
                 first["shared.c"].count("Dkc1VideoExpandCullLeft"), 2)

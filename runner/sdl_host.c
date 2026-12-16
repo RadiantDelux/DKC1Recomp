@@ -41,12 +41,14 @@
 #include <SDL_syswm.h>
 
 #include <float.h>
+#include <math.h>
 #include <limits.h>
 #ifdef _WIN32
 #include "windows_compat.h"
 #include "windows_platform.h"
 #elif defined(__linux__)
 #include "linux_compat.h"
+#include "windows_platform.h" /* shared OpenGL presenter entry points */
 #include <pthread.h>
 #include <unistd.h>
 #else
@@ -167,7 +169,7 @@ typedef struct Dkc1PacingLog {
   int test_stall_fired;
 } Dkc1PacingLog;
 
-static uint8_t s_pixels[kDkc1VideoWidescreenWidth * kDkc1VideoHeight * 4];
+static uint8_t s_pixels[kDkc1VideoMaxWidth * kDkc1VideoHeight * 4];
 static SDL_Window *s_window;
 static SDL_Renderer *s_renderer;
 static SDL_Texture *s_texture;
@@ -213,16 +215,29 @@ static int s_fullscreen;
 static Dkc1MacFullscreenScaling s_fullscreen_scaling;
 static Dkc1GraphicsSettings s_graphics;
 static Dkc1DesktopColorFilter s_color_filter;
-static uint8_t s_display_pixels[kDkc1VideoWidescreenWidth * kDkc1VideoHeight * 4];
+static uint8_t s_display_pixels[kDkc1VideoMaxWidth * kDkc1VideoHeight * 4];
 static int s_input_release_gate;
 static void OpenPauseMenu(int graphics_page);
 
 static int s_width;
+/* Aspect setting "auto": the source width follows the window's drawable
+ * (even, 256..kDkc1VideoMaxWidth columns at the SNES 7:6 pixel aspect), and
+ * the picture fills the window instead of integer-scaling inside it. The
+ * value shares the saved aspect field with the 4:3/16:10/16:9 presets. */
+static int s_aspect_auto;
+static int s_auto_width_pending;
+/* Sharp-bilinear intermediate: nearest integer prescale, then linear fit. */
+static SDL_Texture *s_prescale_texture;
+static int s_prescale_width, s_prescale_height;
 static int s_presentation_output_width;
 static int s_presentation_output_height;
 static int s_renderer_vsync;
 static int s_display_link_active;
 static int s_metal_presenter_active;
+/* The OpenGL presenter (windows_graphics.c) draws the upscalers and every
+ * CRT filter. Windows always uses it; Linux uses it when an OpenGL 3.3
+ * context is available and falls back to SDL_Renderer otherwise. */
+static int s_gl_presenter;
 static long s_host_frame;
 static long s_smoke_test_frames;
 static int s_reanchor_pacer;
@@ -785,6 +800,8 @@ static const char *LayerName(uint8_t mask) {
 }
 
 static const char *AspectName(Dkc1VideoAspect aspect) {
+  if (s_aspect_auto || aspect == kDkc1VideoAspectCustom)
+    return "auto";
   switch (aspect) {
     case kDkc1VideoAspect16x10: return "16:10";
     case kDkc1VideoAspect16x9: return "16:9";
@@ -915,10 +932,23 @@ static int PresentationWidth(void) {
          kSnesPixelAspectDenominator;
 }
 
+static void ApplyPresentationGeometryScaleMode(void) {
+  if (!s_texture)
+    return;
+  /* Retain exact source pixels. Smooth avoids differently sized output
+   * columns at a fractional Retina scale; Pixel Sharp keeps hard nearest-
+   * neighbor edges. This preference changes only the host sampler. */
+  (void)SDL_SetTextureScaleMode(
+      s_texture,
+      (s_fullscreen || s_aspect_auto) &&
+              s_fullscreen_scaling != kDkc1MacFullscreenPixelSharp
+          ? SDL_ScaleModeLinear
+          : SDL_ScaleModeNearest);
+}
+
 static void ApplyPresentationGeometry(void) {
-#ifdef _WIN32
-  return; /* OpenGL fits the live drawable each frame, preserving SNES PAR. */
-#endif
+  if (s_gl_presenter)
+    return; /* OpenGL fits the live drawable each frame, preserving SNES PAR. */
   s_presentation_output_width = 0;
   s_presentation_output_height = 0;
   if (s_metal_presenter_active) {
@@ -926,18 +956,8 @@ static void ApplyPresentationGeometry(void) {
     Dkc1MacMetalPresenterSetScaling(s_fullscreen_scaling);
     Dkc1MacMetalPresenterSetGraphics(&s_graphics);
   }
-  if (s_texture) {
-    /* Retain exact source pixels. Smooth avoids differently sized output
-     * columns at a fractional Retina scale; Pixel Sharp keeps hard nearest-
-     * neighbor edges. This preference changes only the host sampler. */
-    (void)SDL_SetTextureScaleMode(
-        s_texture,
-        s_fullscreen &&
-                s_fullscreen_scaling != kDkc1MacFullscreenPixelSharp
-            ? SDL_ScaleModeLinear
-            : SDL_ScaleModeNearest);
-  }
-  if (s_fullscreen) {
+  ApplyPresentationGeometryScaleMode();
+  if (s_fullscreen || s_aspect_auto) {
     /* macOS fullscreen Spaces resize asynchronously. Use the live drawable
      * as a 1:1 logical target, then fit the texture explicitly in Present().
      * This prevents SDL from retaining the previous integer-sized viewport. */
@@ -971,13 +991,25 @@ static bool InitVideo(void) {
 #ifdef _WIN32
       | SDL_WINDOW_OPENGL
       | (EnvironmentEnabled("DKC1_SMOKE_TEST_HIDDEN") ? SDL_WINDOW_HIDDEN : 0)
+#elif defined(__linux__)
+      | (EnvironmentEnabled("DKC1_SDL_RENDERER") ? 0 : SDL_WINDOW_OPENGL)
 #endif
       );
   if (!s_window)
     return false;
 #ifdef _WIN32
   Dkc1WindowsAttach(s_window);
-  return Dkc1WindowsGraphicsInit(s_window);
+  s_gl_presenter = Dkc1WindowsGraphicsInit(s_window);
+  return s_gl_presenter;
+#elif defined(__linux__)
+  if (!EnvironmentEnabled("DKC1_SDL_RENDERER")) {
+    if (Dkc1WindowsGraphicsInit(s_window)) {
+      s_gl_presenter = 1;
+      return true;
+    }
+    fprintf(stderr, "[gl-graphics] OpenGL 3.3 presenter unavailable; using "
+                    "SDL_Renderer without CRT filters\n");
+  }
 #endif
 
   SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
@@ -1091,14 +1123,74 @@ static void InitDisplayLink(void) {
 #endif
 }
 
+/* Width in source columns needed to fill an output of w x h device pixels
+ * at the SNES 7:6 pixel aspect, before clamping to the supported range. */
+static double AutoNeededWidth(int w, int h) {
+  return (double)w / h * kDkc1VideoHeight * kSnesPixelAspectDenominator /
+         kSnesPixelAspectNumerator;
+}
+
+static int AutoRenderWidth(void) {
+  int w = 0, h = 0;
+  if (s_gl_presenter)
+    SDL_GL_GetDrawableSize(s_window, &w, &h);
+  else if (!s_renderer || SDL_GetRendererOutputSize(s_renderer, &w, &h) != 0)
+    return s_width;
+  if (w <= 0 || h <= 0)
+    return s_width;
+  /* Round up to an even width: at most one column per side is cropped. */
+  int width = 2 * (int)ceil(AutoNeededWidth(w, h) / 2.0);
+  if (width < kDkc1VideoNativeWidth) width = kDkc1VideoNativeWidth;
+  if (width > kDkc1VideoMaxWidth) width = kDkc1VideoMaxWidth;
+  return width;
+}
+
+/* Sharp bilinear: nearest-neighbour prescale by whole factors, then a linear
+ * fit of that larger image. Pixels stay crisp; only the fractional remainder
+ * is blended, so columns never alternate in width. */
+static SDL_Texture *SharpPrescale(const SDL_Rect *destination) {
+  if (!destination ||
+      s_fullscreen_scaling != kDkc1MacFullscreenSharpBilinear ||
+      !SDL_RenderTargetSupported(s_renderer))
+    return NULL;
+  const int ky = destination->h / kDkc1VideoHeight;
+  const int kx = destination->w / s_width;
+  if (ky < 2 && kx < 2)
+    return NULL;
+  const int width = s_width * (kx > 1 ? kx : 1);
+  const int height = kDkc1VideoHeight * (ky > 1 ? ky : 1);
+  if (!s_prescale_texture || s_prescale_width != width ||
+      s_prescale_height != height) {
+    if (s_prescale_texture)
+      SDL_DestroyTexture(s_prescale_texture);
+    s_prescale_texture = SDL_CreateTexture(
+        s_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET,
+        width, height);
+    s_prescale_width = s_prescale_texture ? width : 0;
+    s_prescale_height = s_prescale_texture ? height : 0;
+    if (!s_prescale_texture)
+      return NULL;
+    SDL_SetTextureBlendMode(s_prescale_texture, SDL_BLENDMODE_NONE);
+    (void)SDL_SetTextureScaleMode(s_prescale_texture, SDL_ScaleModeLinear);
+  }
+  (void)SDL_SetTextureScaleMode(s_texture, SDL_ScaleModeNearest);
+  if (SDL_SetRenderTarget(s_renderer, s_prescale_texture) != 0)
+    return NULL;
+  SDL_RenderCopy(s_renderer, s_texture, NULL, NULL);
+  SDL_SetRenderTarget(s_renderer, NULL);
+  return s_prescale_texture;
+}
+
 static void PreparePresentation(void) {
   const uint8_t *display=Dkc1DesktopColorFilterApply(&s_color_filter,s_pixels,
       s_display_pixels,(size_t)s_width*kDkc1VideoHeight);
   if (!display) display=s_pixels;
-#ifdef _WIN32
-  Dkc1WindowsGraphicsDraw((const uint32_t *)display,s_width,kDkc1VideoHeight,
-                         PresentationWidth(),&s_graphics);
-  return;
+#if defined(_WIN32) || defined(__linux__)
+  if (s_gl_presenter) {
+    Dkc1WindowsGraphicsDraw((const uint32_t *)display,s_width,kDkc1VideoHeight,
+                           PresentationWidth(),&s_graphics);
+    return;
+  }
 #endif
   if (s_metal_presenter_active) {
     Dkc1MacPresentationFrameInfo info = {
@@ -1117,7 +1209,7 @@ static void PreparePresentation(void) {
   }
   SDL_Rect destination;
   SDL_Rect *destination_ptr = NULL;
-  if (s_fullscreen) {
+  if (s_fullscreen || s_aspect_auto) {
     int output_width = 0;
     int output_height = 0;
     if (SDL_GetRendererOutputSize(s_renderer, &output_width,
@@ -1127,8 +1219,18 @@ static void PreparePresentation(void) {
           output_height != s_presentation_output_height)
         ApplyPresentationGeometry();
       const int presentation_width = PresentationWidth();
-      if ((int64_t)output_width * kDkc1VideoHeight <=
-          (int64_t)output_height * presentation_width) {
+      /* Auto width already matches the output: fill its height and let the
+       * at-most-one-column rounding overflow be cropped at the sides. */
+      const bool fill_height =
+          s_aspect_auto &&
+          AutoNeededWidth(output_width, output_height) >=
+              kDkc1VideoNativeWidth;
+      if (fill_height) {
+        destination.h = output_height;
+        destination.w = (output_height * presentation_width +
+                         kDkc1VideoHeight / 2) / kDkc1VideoHeight;
+      } else if ((int64_t)output_width * kDkc1VideoHeight <=
+                 (int64_t)output_height * presentation_width) {
         destination.w = output_width;
         destination.h = (output_width * kDkc1VideoHeight +
                          presentation_width / 2) / presentation_width;
@@ -1143,14 +1245,21 @@ static void PreparePresentation(void) {
     }
   }
   SDL_UpdateTexture(s_texture, NULL, display, s_width * 4);
+  SDL_Texture *source = SharpPrescale(destination_ptr);
+  if (!source) {
+    source = s_texture;
+    ApplyPresentationGeometryScaleMode();
+  }
   SDL_RenderClear(s_renderer);
-  SDL_RenderCopy(s_renderer, s_texture, NULL, destination_ptr);
+  SDL_RenderCopy(s_renderer, source, NULL, destination_ptr);
 }
 
 static void SubmitPresentation(void) {
-#ifdef _WIN32
-  Dkc1WindowsGraphicsSwap();
-  return;
+#if defined(_WIN32) || defined(__linux__)
+  if (s_gl_presenter) {
+    Dkc1WindowsGraphicsSwap();
+    return;
+  }
 #endif
   if (!s_metal_presenter_active)
     SDL_RenderPresent(s_renderer);
@@ -1671,31 +1780,35 @@ static void ExportRepro(void) {
 /* Switch only the host presentation width. The cartridge state is left
  * untouched, while the existing visible frame is center-cropped or centered
  * over black so a paused aspect change is immediately intelligible. */
-static void SetAspectMode(Dkc1VideoAspect requested) {
-  const Dkc1VideoAspect old_aspect = Dkc1VideoGetAspect();
-  if (old_aspect == requested)
-    return;
+static Dkc1VideoAspect HostAspect(void) {
+  return s_aspect_auto ? kDkc1VideoAspectCustom : Dkc1VideoGetAspect();
+}
 
-  ClearRewind();
+/* Rebind the PPU, framebuffer and texture to a new even source width. The
+ * previous image is re-centred so the next present shows no stale columns. */
+static bool RebindRenderWidth(int new_width) {
   const int old_width = s_width;
-  Dkc1VideoSetAspect(requested);
-  const int new_width = Dkc1VideoWidth();
-#ifndef _WIN32
-  SDL_Texture *new_texture = SDL_CreateTexture(
-      s_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
-      new_width, kDkc1VideoHeight);
-  if (!new_texture) {
-    Dkc1VideoSetAspect(old_aspect);
-    snprintf(s_status, sizeof s_status, "aspect change failed: %.180s",
-             SDL_GetError());
-    UpdateTitle();
-    return;
+  if (new_width == old_width)
+    return true;
+  ClearRewind();
+  if (!Dkc1VideoSetRenderWidth(new_width))
+    return false;
+  SDL_Texture *new_texture = NULL;
+  if (!s_gl_presenter) {
+    new_texture = SDL_CreateTexture(
+        s_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+        new_width, kDkc1VideoHeight);
+    if (!new_texture) {
+      Dkc1VideoSetRenderWidth(old_width);
+      snprintf(s_status, sizeof s_status, "aspect change failed: %.180s",
+               SDL_GetError());
+      UpdateTitle();
+      return false;
+    }
+    SDL_SetTextureBlendMode(new_texture, SDL_BLENDMODE_NONE);
   }
-  SDL_SetTextureBlendMode(new_texture, SDL_BLENDMODE_NONE);
-#endif
 
-  static uint8_t remapped[kDkc1VideoWidescreenWidth *
-                          kDkc1VideoHeight * 4];
+  static uint8_t remapped[kDkc1VideoMaxWidth * kDkc1VideoHeight * 4];
   const int copy_width = old_width < new_width ? old_width : new_width;
   const int source_x = old_width > new_width ? (old_width - new_width) / 2 : 0;
   const int dest_x = new_width > old_width ? (new_width - old_width) / 2 : 0;
@@ -1708,22 +1821,58 @@ static void SetAspectMode(Dkc1VideoAspect requested) {
   memcpy(s_pixels, remapped,
          (size_t)new_width * kDkc1VideoHeight * 4);
 
-#ifndef _WIN32
-  SDL_DestroyTexture(s_texture);
-  s_texture = new_texture;
-#endif
+  if (!s_gl_presenter) {
+    SDL_DestroyTexture(s_texture);
+    s_texture = new_texture;
+  }
   s_width = new_width;
-  s_graphics.aspect=requested; Dkc1MacSaveGraphics(&s_graphics);
   Dkc1BeginDrawing(s_pixels, (size_t)s_width * 4);
   ApplyPresentationGeometry();
-  if (!s_fullscreen)
+  s_reanchor_pacer = 1;
+  return true;
+}
+
+static void SetAspectMode(Dkc1VideoAspect requested) {
+  const bool auto_mode = requested == kDkc1VideoAspectCustom;
+  if (HostAspect() == requested)
+    return;
+  s_aspect_auto = auto_mode;
+  int width = kDkc1VideoNativeWidth;
+  if (auto_mode)
+    width = AutoRenderWidth();
+  else if (requested == kDkc1VideoAspect16x10)
+    width = kDkc1VideoWidescreen16x10Width;
+  else if (requested == kDkc1VideoAspect16x9)
+    width = kDkc1VideoWidescreenWidth;
+  if (!RebindRenderWidth(width)) {
+    s_aspect_auto = 0;
+    return;
+  }
+  /* A same-width switch (auto at a 16:9 window) still changes the fit. */
+  ApplyPresentationGeometry();
+  s_graphics.aspect = HostAspect(); Dkc1MacSaveGraphics(&s_graphics);
+  /* Presets size the window to themselves; auto follows the window. */
+  if (!s_fullscreen && !auto_mode)
     ApplyWindowedSize();
   snprintf(s_status, sizeof s_status, "aspect changed to %s (%dx%d)",
-           AspectName(requested),
-           s_width, kDkc1VideoHeight);
-  s_reanchor_pacer = 1;
+           AspectName(HostAspect()), s_width, kDkc1VideoHeight);
   Present();
   UpdateTitle();
+}
+
+/* Auto aspect: re-derive the source width after a resize, on the frame it
+ * arrives, so the picture keeps filling the window while it is dragged. A
+ * mid-level width change recalibrates the terrain on that same frame. */
+static void UpdateAutoRenderWidth(void) {
+  if (!s_aspect_auto)
+    return;
+  s_auto_width_pending = 0;
+  const int width = AutoRenderWidth();
+  if (width != s_width && RebindRenderWidth(width)) {
+    snprintf(s_status, sizeof s_status, "auto width %dx%d", s_width,
+             kDkc1VideoHeight);
+    UpdateTitle();
+  }
 }
 
 static void SetFullscreen(int fullscreen) {
@@ -1795,22 +1944,22 @@ void Dkc1MacAssistEnabled(int enabled) {
 
 void Dkc1MacApplyGraphics(Dkc1GraphicsSettings *settings) {
   Dkc1GraphicsSettings next=*settings; Dkc1GraphicsClamp(&next);
-#ifndef _WIN32
-  if (!s_metal_presenter_active && (next.display || next.upscaler==kDkc1UpscalerReconstruct)) {
+  if (!s_gl_presenter && !s_metal_presenter_active && (next.display || next.upscaler==kDkc1UpscalerReconstruct)) {
     next.display=0; next.upscaler=kDkc1UpscalerNearest;
-    snprintf(s_status,sizeof s_status,"Reconstruct and CRT require the Metal presenter.");
+    snprintf(s_status,sizeof s_status,"Reconstruct and CRT need the OpenGL or Metal presenter.");
   }
-#endif
+  /* The single-pass filters exist only in the OpenGL presenter. */
+  if (!s_gl_presenter && next.display>kDkc1DisplayCrt) next.display=kDkc1DisplayFlat;
   if (next.screen!=s_graphics.screen && !Dkc1DesktopColorFilterInit(&s_color_filter,next.screen))
     next.screen=s_graphics.screen;
   int resize=next.window_scale!=s_graphics.window_scale;
   int audio_change=next.audio_enabled!=s_graphics.audio_enabled;
   s_graphics=next;
-  if (Dkc1VideoGetAspect()!=next.aspect) SetAspectMode(next.aspect);
+  if (HostAspect()!=next.aspect) SetAspectMode(next.aspect);
   if (Dkc1VideoGetEdgePolicy()!=next.edge) SetEdgePolicy(next.edge);
   if (s_fullscreen!=next.fullscreen) SetFullscreen(next.fullscreen);
   if (resize && !s_fullscreen) ApplyWindowedSize();
-  s_graphics.aspect=Dkc1VideoGetAspect();
+  s_graphics.aspect=HostAspect();
   s_graphics.fullscreen=s_fullscreen;
   if (audio_change) ResetAudioTimeline();
   Dkc1MacSaveGraphics(&s_graphics);
@@ -1838,7 +1987,7 @@ static void OpenPauseMenu(int graphics_page) {
   int was_paused=s_paused;
   s_paused=1; s_step_once=0; StopControllerRumble();
   if (s_audio_device) SDL_PauseAudioDevice(s_audio_device,1);
-  s_graphics.aspect=Dkc1VideoGetAspect(); s_graphics.edge=Dkc1VideoGetEdgePolicy();
+  s_graphics.aspect=HostAspect(); s_graphics.edge=Dkc1VideoGetEdgePolicy();
   s_graphics.fullscreen=s_fullscreen;
   // Discard older packets so the menu rests on the latest completed image.
   Dkc1MacMetalPresenterFlush(); Present(); UpdateTitle();
@@ -1856,6 +2005,23 @@ static void OpenPauseMenu(int graphics_page) {
   s_reanchor_pacer=1;
   SDL_FlushEvent(SDL_KEYDOWN); SDL_FlushEvent(SDL_KEYUP);
   Dkc1MacMetalPresenterSetActive(1); Present(); UpdateTitle();
+}
+
+/* Shift+F10 steps through flat, the project's CRT tube model, CRT-Lottes
+ * and CRT-Hyllian. Hosts without a pause menu (Linux) have no other way to
+ * pick one; the choice is saved with the graphics settings. */
+static void CycleDisplayFilter(void) {
+  if (!s_gl_presenter && !s_metal_presenter_active) {
+    snprintf(s_status, sizeof s_status,
+             "CRT filters need the OpenGL presenter");
+    return;
+  }
+  Dkc1GraphicsSettings next = s_graphics;
+  const int count = s_gl_presenter ? kDkc1DisplayCount : kDkc1DisplayCrt + 1;
+  next.display = (next.display + 1) % count;
+  Dkc1MacApplyGraphics(&next);
+  snprintf(s_status, sizeof s_status, "filter: %s",
+           Dkc1CrtDisplayName(s_graphics.display));
 }
 
 static void HandleKey(SDL_Keycode key, SDL_Keymod mod) {
@@ -1891,6 +2057,15 @@ static void HandleKey(SDL_Keycode key, SDL_Keymod mod) {
     s_step_once = 1;
   } else if (key == SDLK_F9) {
     ExportRepro();
+  } else if (key == SDLK_F10 && (mod & KMOD_SHIFT)) {
+    CycleDisplayFilter();
+  } else if (key == SDLK_F10) {
+    /* F10 toggles the two supported shapes. The window-following "auto"
+     * width is experimental (DKC1_ASPECT=auto): very wide views exhaust the
+     * cartridge's eight sprite palettes and change enemy behaviour. */
+    SetAspectMode(HostAspect() == kDkc1VideoAspectNative
+                      ? kDkc1VideoAspect16x9
+                      : kDkc1VideoAspectNative);
   } else if (key == SDLK_F11 || ((mod & KMOD_GUI) && key == SDLK_s)) {
     QuickSave();
   } else if (key == SDLK_F12 || ((mod & KMOD_GUI) && key == SDLK_l)) {
@@ -2120,17 +2295,26 @@ static void PollEvents(void) {
             event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
             event.window.event == SDL_WINDOWEVENT_RESTORED)
           s_reanchor_pacer = 1;
+        if (s_aspect_auto &&
+            (event.window.event == SDL_WINDOWEVENT_RESIZED ||
+             event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+             event.window.event == SDL_WINDOWEVENT_RESTORED ||
+             event.window.event == SDL_WINDOWEVENT_MAXIMIZED))
+          s_auto_width_pending = 1;
         break;
       default:
         break;
     }
-  }
+  }  UpdateAutoRenderWidth();
 }
 
 static void Cleanup(uint8_t *rom) {
 #ifdef _WIN32
   Dkc1WindowsDetach();
   Dkc1WindowsGraphicsClose();
+#elif defined(__linux__)
+  if (s_gl_presenter)
+    Dkc1WindowsGraphicsClose();
 #endif
   char error[256];
   if (!Dkc1WramDumpClose(&s_wram_dump, error, sizeof error))
@@ -2199,6 +2383,17 @@ int main(int argc, char **argv) {
     fprintf(stderr, "SDL initialization failed: %s\n", SDL_GetError());
     return 3;
   }
+#ifdef __linux__
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+                      SDL_GL_CONTEXT_PROFILE_CORE);
+  if (argc > 1 && strcmp(argv[1], "--graphics-test") == 0) {
+    const int result = Dkc1WindowsGraphicsTest();
+    SDL_Quit();
+    return result;
+  }
+#endif
 #ifdef _WIN32
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,3);
@@ -2270,17 +2465,24 @@ int main(int argc, char **argv) {
   Dkc1DesktopColorFilterInit(&s_color_filter,s_graphics.screen);
   const char *aspect = getenv("DKC1_ASPECT");
   const char *widescreen = getenv("DKC1_WIDESCREEN");
-  if (aspect && strcmp(aspect, "16:10") == 0)
-    Dkc1VideoSetAspect(kDkc1VideoAspect16x10);
-  else if (aspect && strcmp(aspect, "4:3") == 0)
+  if (aspect && strcmp(aspect, "4:3") == 0)
     Dkc1VideoSetAspect(kDkc1VideoAspectNative);
   else if (aspect && strcmp(aspect,"16:9")==0)
     Dkc1VideoSetAspect(kDkc1VideoAspect16x9);
+  else if (aspect && strcmp(aspect,"auto")==0)
+    s_aspect_auto = 1;
   else if (widescreen)
     Dkc1VideoSetWidescreen(*widescreen!='0');
   else
-    Dkc1VideoSetAspect(s_graphics.aspect);
-  s_graphics.aspect=Dkc1VideoGetAspect();
+    Dkc1VideoSetAspect(s_graphics.aspect == kDkc1VideoAspectNative
+                           ? kDkc1VideoAspectNative
+                           : kDkc1VideoAspect16x9);
+  /* Auto starts at the 16:9 preset; the first window size settles it. */
+  if (s_aspect_auto) {
+    Dkc1VideoSetAspect(kDkc1VideoAspect16x9);
+    s_auto_width_pending = 1;
+  }
+  s_graphics.aspect=HostAspect();
   {
     /* Level-wall presentation: the View menu's saved choice (glide when
      * never set), overridden by DKC1_WIDESCREEN_EDGE for this run only. */
@@ -2290,6 +2492,9 @@ int main(int argc, char **argv) {
     if (edge_text && *edge_text &&
         Dkc1EdgePolicyFromName(edge_text, &edge_policy))
       Dkc1VideoSetEdgePolicy(edge_policy);
+    /* Keep the settings copy in step: re-applying graphics settings (a
+     * filter change) must not restore a stale saved policy mid-session. */
+    s_graphics.edge = Dkc1VideoGetEdgePolicy();
   }
   Dkc1VideoSetRom(rom, rom_size);
   RtlRegisterGame(Dkc1GameInfo());

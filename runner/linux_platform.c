@@ -273,8 +273,13 @@ Dkc1MacFullscreenScaling Dkc1MacSavedFullscreenScaling(void) {
   return (Dkc1MacFullscreenScaling)ReadInt("Host", "Scaling", kDkc1MacFullscreenSharpBilinear);
 }
 void Dkc1MacSetFullscreenScaling(Dkc1MacFullscreenScaling v) { WriteInt("Host", "Scaling", v); }
+/* Linux has no menu to pick a level-edge policy, so the stored value was only
+ * ever the old glide default. Always bars: the wide view stays centered on
+ * the cartridge camera exactly like 4:3, and whatever lies past a level wall
+ * is left black. Nothing is held or shifted, so no plane can drift.
+ * DKC1_WIDESCREEN_EDGE still overrides it for a run (e.g. shift). */
 Dkc1EdgePolicy Dkc1MacSavedWidescreenEdge(void) {
-  return (Dkc1EdgePolicy)ReadInt("GraphicsV1", "edge", kDkc1EdgeGlide);
+  return kDkc1EdgeBars;
 }
 void Dkc1MacSetWidescreenEdge(Dkc1EdgePolicy v) { WriteInt("GraphicsV1", "edge", v); }
 

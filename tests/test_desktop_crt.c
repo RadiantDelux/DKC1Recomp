@@ -165,6 +165,12 @@ static void CheckNames(void) {
       !Dkc1CrtDisplayFromName("crt", &value) || value != kDkc1DisplayCrt ||
       !Dkc1CrtDisplayFromName("flat", &value) || value != kDkc1DisplayFlat ||
       !Dkc1CrtDisplayFromName("1", &value) || value != kDkc1DisplayCrt ||
+      strcmp(Dkc1CrtDisplayName(kDkc1DisplayLottes), "crt-lottes") != 0 ||
+      strcmp(Dkc1CrtDisplayName(kDkc1DisplayHyllian), "crt-hyllian") != 0 ||
+      !Dkc1CrtDisplayFromName("crt-lottes", &value) ||
+      value != kDkc1DisplayLottes ||
+      !Dkc1CrtDisplayFromName("hyllian", &value) ||
+      value != kDkc1DisplayHyllian ||
       Dkc1CrtDisplayFromName("plasma", &value) ||
       Dkc1CrtDisplayFromName(NULL, &value))
     Fail("display names");

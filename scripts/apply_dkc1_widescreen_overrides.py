@@ -150,9 +150,17 @@ def adapt_function_constant(sources: dict[Path, str], symbol: str,
     # Migrate generated trees adapted by the earlier global object-window
     # experiment. Proxy mode needs scanner-only helpers so normal sprite,
     # banana, and rope presentation remain wide.
-    if helper.startswith("Dkc1VideoObjectScanner"):
-        legacy_helper = ("Dkc1VideoExpandCullLeft" if helper.endswith("Left")
-                         else "Dkc1VideoExpandCullSpan")
+    # Right-edge windows were first adapted with the left-edge helpers, which
+    # move them against the presentation bias.
+    legacy_helpers = []
+    if helper.endswith("Right"):
+        legacy_helpers.append(helper[:-len("Right")] + "Left")
+        if helper.startswith("Dkc1VideoObjectScanner"):
+            legacy_helpers.append("Dkc1VideoExpandCullLeft")
+    elif helper.startswith("Dkc1VideoObjectScanner"):
+        legacy_helpers.append("Dkc1VideoExpandCullLeft" if helper.endswith("Left")
+                              else "Dkc1VideoExpandCullSpan")
+    for legacy_helper in legacy_helpers:
         legacy = f"{legacy_helper}({literal})"
         if legacy in block:
             if block.count(legacy) != 1:
@@ -693,7 +701,7 @@ def apply_overrides(generated_dir: Path) -> list[Path]:
     for symbol, block in PREFETCH_BLOCKS:
         adapt_function_constant(
             sources, symbol, f"L_{block}_M0X0:",
-            "0x120", "Dkc1VideoObjectScannerCullLeft")
+            "0x120", "Dkc1VideoObjectScannerCullRight")
     adapt_placed_actor_phase_guard(sources)
     adapt_type5_child_retry(sources)
     adapt_margin_proxy_render_calls(sources)
@@ -703,7 +711,7 @@ def apply_overrides(generated_dir: Path) -> list[Path]:
     # camera bounds stock.
     adapt_function_constant(
         sources, "CODE_B8B918_M0X0", "L_B918_M0X0:",
-        "0x100", "Dkc1VideoExpandCullLeft")
+        "0x100", "Dkc1VideoExpandCullRight")
     adapt_function_constant(
         sources, "CODE_B8B918_M0X0", "L_B93E_M0X0:",
         "0x10f", "Dkc1VideoExpandCullSpan")
@@ -712,7 +720,7 @@ def apply_overrides(generated_dir: Path) -> list[Path]:
         "0xf", "Dkc1VideoExpandCullLeft")
     adapt_function_constant(
         sources, "CODE_B8B9B5_M0X0", "L_BA11_M0X0:",
-        "0x107", "Dkc1VideoExpandCullLeft")
+        "0x107", "Dkc1VideoExpandCullRight")
     adapt_function_accumulator_write(
         sources, "CODE_B8B9B5_M0X0", "L_BA67_M0X1:", 1,
         "Dkc1VideoPromoteOamXHigh")

@@ -19,9 +19,9 @@ enum {
   kDkc1VideoWidescreenExtra = 43,
   kDkc1VideoWidescreenWidth =
       kDkc1VideoNativeWidth + 2 * kDkc1VideoWidescreenExtra,
-  /* The pinned PPU has capacity for 96 extra columns per side. Mobile hosts
+  /* The PPU has capacity for 1024 extra columns per side (about 12:1). Hosts
    * can request an even width within this capacity without changing presets. */
-  kDkc1VideoMaxWidth = 448,
+  kDkc1VideoMaxWidth = 2304,
   kDkc1VideoBytesPerPixel = 4,
 };
 
@@ -42,7 +42,7 @@ void Dkc1VideoSetWidescreen(bool enabled);
 bool Dkc1VideoIsWidescreen(void);
 void Dkc1VideoSetAspect(Dkc1VideoAspect aspect);
 Dkc1VideoAspect Dkc1VideoGetAspect(void);
-/* Select an even 256..448 source width. Invalid requests leave the current
+/* Select an even 256..kDkc1VideoMaxWidth source width. Invalid requests leave the current
  * width untouched. The caller must allocate and bind a matching framebuffer.
  * Existing calibration, fallback, activation and gameplay policies still apply. */
 bool Dkc1VideoSetRenderWidth(int width);
@@ -60,10 +60,15 @@ size_t Dkc1VideoPixelCount(void);
  */
 uint16_t Dkc1VideoExpandCullLeft(uint16_t native_margin);
 uint16_t Dkc1VideoExpandCullSpan(uint16_t native_span);
+/* Right-edge counterpart of ExpandCullLeft for windows written as
+ * camera + constant. The live view's right edge moves with the presentation
+ * bias in the same direction as its left edge, so it adds extra + bias. */
+uint16_t Dkc1VideoExpandCullRight(uint16_t native_margin);
 /* Placed-object scanner constants stay native when the host-owned margin
  * proxy experiment is enabled; other sprite/OAM culls remain widened. */
 uint16_t Dkc1VideoObjectScannerCullLeft(uint16_t native_margin);
 uint16_t Dkc1VideoObjectScannerCullSpan(uint16_t native_span);
+uint16_t Dkc1VideoObjectScannerCullRight(uint16_t native_margin);
 uint16_t Dkc1VideoPromoteOamXHigh(uint16_t screen_x);
 void Dkc1VideoSetPresentationBias(int bias);
 int Dkc1VideoPresentationBias(void);

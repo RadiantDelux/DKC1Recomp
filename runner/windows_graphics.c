@@ -1,5 +1,7 @@
-/* Windows OpenGL implementation of the existing Mac presentation passes.
- * Only immutable completed host pixels are read. No guest state is touched. */
+/* OpenGL implementation of the existing Mac presentation passes, used by the
+ * Windows and Linux hosts, plus the single-pass CRT-Lottes and CRT-Hyllian
+ * filters. Only immutable completed host pixels are read. No guest state is
+ * touched. */
 #include "windows_platform.h"
 #include "desktop_crt.h"
 #include <SDL_opengl.h>
@@ -8,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "windows_shaders.h"
+#include "desktop_crt_shaders.h"
 
 #define GL_API(X) \
  X(PFNGLCREATESHADERPROC,CreateShader) X(PFNGLSHADERSOURCEPROC,ShaderSource) \
@@ -26,12 +29,16 @@
 #define DECLARE(type,name) static type p##name;
 GL_API(DECLARE)
 #undef DECLARE
-enum { Flat,Reconstruct,Lines,Beam,Down,Blur,Compose,PassCount };
+enum { Flat,Reconstruct,Lines,Beam,Down,Blur,Compose,Lottes,Hyllian,PassCount };
 typedef struct Target { GLuint texture; int w,h; } Target;
 static SDL_Window *s_window;
 static SDL_GLContext s_context;
 static GLuint s_programs[PassCount],s_vao,s_fbo;
 static Target s_input,s_lines,s_beam,s_glow[2],s_halo[2];
+/* Final-pass destination: the window (0), or an offscreen framebuffer of
+ * s_present_w x s_present_h for the graphics test's captures. */
+static GLuint s_present_fbo;
+static int s_present_w,s_present_h;
 static const char *vertex_source=
   "#version 330 core\nout vec2 v_uv;\n"
   "uniform int final_pass;\n"
@@ -44,7 +51,7 @@ static GLuint Shader(GLenum type,const char *source) {
   GLuint shader=pCreateShader(type); pShaderSource(shader,1,&source,NULL);
   pCompileShader(shader); GLint ok=0; pGetShaderiv(shader,GL_COMPILE_STATUS,&ok);
   if (!ok) { char error[4096]; pGetShaderInfoLog(shader,sizeof error,NULL,error);
-    fprintf(stderr,"Windows shader compile failure: %s\n",error); pDeleteShader(shader); return 0; }
+    fprintf(stderr,"OpenGL shader compile failure: %s\n",error); pDeleteShader(shader); return 0; }
   return shader;
 }
 static bool Ensure(Target *target,int w,int h,bool input) {
@@ -64,7 +71,7 @@ static void Bind(int unit,Target *target,bool linear) {
   glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,linear ? GL_LINEAR : GL_NEAREST);
 }
 static bool Pass(int index,Target *source,Target *target,int x,int y,int w,int h,float *u) {
-  pBindFramebuffer(GL_FRAMEBUFFER,target ? s_fbo : 0);
+  pBindFramebuffer(GL_FRAMEBUFFER,target ? s_fbo : s_present_fbo);
   if (target) {
     pFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,target->texture,0);
     if (pCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) return false;
@@ -79,7 +86,15 @@ static bool Pass(int index,Target *source,Target *target,int x,int y,int w,int h
   pBindVertexArray(s_vao); glDrawArrays(GL_TRIANGLE_STRIP,0,4);
   return glGetError()==GL_NO_ERROR;
 }
+static bool GraphicsInit(SDL_Window *window);
+/* A failed init must leave no context behind: Linux then presents the same
+ * window through SDL_Renderer. */
 bool Dkc1WindowsGraphicsInit(SDL_Window *window) {
+  if (GraphicsInit(window)) return true;
+  if (s_context) { SDL_GL_DeleteContext(s_context); s_context=NULL; }
+  return false;
+}
+static bool GraphicsInit(SDL_Window *window) {
   s_window=window; s_context=SDL_GL_CreateContext(window);
   if (!s_context) return false;
 #define LOAD(type,name) p##name=(type)SDL_GL_GetProcAddress("gl" #name); if(!p##name)return false;
@@ -87,11 +102,12 @@ bool Dkc1WindowsGraphicsInit(SDL_Window *window) {
 #undef LOAD
   GLuint vertex=Shader(GL_VERTEX_SHADER,vertex_source); if(!vertex)return false;
   for(int i=0;i<PassCount;i++) {
-    GLuint fragment=Shader(GL_FRAGMENT_SHADER,kWindowsShaders[i]); if(!fragment)return false;
+    const char *source=i==Lottes?kDkc1CrtLottesShader:i==Hyllian?kDkc1CrtHyllianShader:kWindowsShaders[i];
+    GLuint fragment=Shader(GL_FRAGMENT_SHADER,source); if(!fragment)return false;
     GLuint program=pCreateProgram(); pAttachShader(program,vertex); pAttachShader(program,fragment);
     pLinkProgram(program); pDeleteShader(fragment); GLint ok=0; pGetProgramiv(program,GL_LINK_STATUS,&ok);
     if(!ok) { char error[4096];pGetProgramInfoLog(program,sizeof error,NULL,error);
-      fprintf(stderr,"Windows shader link failure: %s\n",error);return false; }
+      fprintf(stderr,"OpenGL shader link failure: %s\n",error);return false; }
     s_programs[i]=program; pUseProgram(program);
     const char *names[]={"source","lines","image","glow","halo"};
     const int units[]={0,0,0,1,2};
@@ -99,17 +115,19 @@ bool Dkc1WindowsGraphicsInit(SDL_Window *window) {
   }
   pDeleteShader(vertex); pGenVertexArrays(1,&s_vao);pGenFramebuffers(1,&s_fbo);
   SDL_GL_SetSwapInterval(0); /* QPC is the single 60 Hz producer authority. */
-  fprintf(stderr,"[windows-graphics] OpenGL %s; all 7 shader passes ready\n",glGetString(GL_VERSION));
+  fprintf(stderr,"[gl-graphics] OpenGL %s; all %d shader passes ready\n",glGetString(GL_VERSION),(int)PassCount);
   return true;
 }
 void Dkc1WindowsGraphicsDraw(const uint32_t *pixels,int w,int h,int display_width,const Dkc1GraphicsSettings *settings) {
   if(!s_context)return;
   SDL_GL_MakeCurrent(s_window,s_context);
-  int ow,oh;SDL_GL_GetDrawableSize(s_window,&ow,&oh);if(ow<1||oh<1)return;
+  int ow,oh;SDL_GL_GetDrawableSize(s_window,&ow,&oh);
+  if(s_present_fbo){ow=s_present_w;oh=s_present_h;}
+  if(ow<1||oh<1)return;
   int vw=ow,vh=ow*h/display_width;
   if(vh>oh){vh=oh;vw=oh*display_width/h;}
   int x=(ow-vw)/2,y=(oh-vh)/2;
-  pBindFramebuffer(GL_FRAMEBUFFER,0);glViewport(0,0,ow,oh);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
+  pBindFramebuffer(GL_FRAMEBUFFER,s_present_fbo);glViewport(0,0,ow,oh);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
   pActiveTexture(GL_TEXTURE0);
   if(!Ensure(&s_input,w,h,true))return;
   glBindTexture(GL_TEXTURE_2D,s_input.texture);
@@ -134,11 +152,13 @@ void Dkc1WindowsGraphicsDraw(const uint32_t *pixels,int w,int h,int display_widt
       u[12]=0;u[13]=1;ok=ok&&Pass(Blur,b,a,0,0,a->w,a->h,u);
     }
     ok=ok&&Pass(Compose,&s_beam,NULL,x,y,vw,vh,u);
+  }else if(settings->display==kDkc1DisplayLottes||settings->display==kDkc1DisplayHyllian){
+    ok=Pass(settings->display==kDkc1DisplayLottes?Lottes:Hyllian,&s_input,NULL,x,y,vw,vh,u);
   }else{
     if(settings->upscaler!=kDkc1UpscalerReconstruct)u[4]=(float)settings->upscaler;
     ok=Pass(settings->upscaler==kDkc1UpscalerReconstruct?Reconstruct:Flat,&s_input,NULL,x,y,vw,vh,u);
   }
-  if(!ok)fprintf(stderr,"[windows-graphics] render pass failed\n");
+  if(!ok)fprintf(stderr,"[gl-graphics] render pass failed\n");
 }
 void Dkc1WindowsGraphicsSwap(void){if(s_context)SDL_GL_SwapWindow(s_window);}
 void Dkc1WindowsGraphicsClose(void){
@@ -148,15 +168,58 @@ void Dkc1WindowsGraphicsClose(void){
   for(int i=0;i<PassCount;i++){pDeleteProgram(s_programs[i]);s_programs[i]=0;}
   pDeleteVertexArrays(1,&s_vao);pDeleteFramebuffers(1,&s_fbo);SDL_GL_DeleteContext(s_context);s_context=NULL;
 }
+/* Optional visual check: DKC1_GRAPHICS_TEST_SOURCE names a binary PPM
+ * frame and DKC1_GRAPHICS_TEST_DUMP a directory; every display mode is
+ * drawn from it at 4x and written there as display-N.ppm. */
+static void DumpDisplayModes(SDL_Window *window){
+  const char *source_path=getenv("DKC1_GRAPHICS_TEST_SOURCE"),*dir=getenv("DKC1_GRAPHICS_TEST_DUMP");
+  if(!source_path||!dir)return;
+  FILE *f=fopen(source_path,"rb");if(!f)return;
+  int w=0,h=0,max=0;
+  if(fscanf(f,"P6 %d %d %d",&w,&h,&max)!=3||w<1||h<1||w>4096||h>4096){fclose(f);return;}
+  fgetc(f);
+  uint8_t *rgb=malloc((size_t)w*h*3);uint32_t *src=malloc((size_t)w*h*4);
+  if(!rgb||!src||fread(rgb,3,(size_t)w*h,f)!=(size_t)w*h){fclose(f);free(rgb);free(src);return;}
+  fclose(f);
+  for(int i=0;i<w*h;i++)src[i]=0xff000000u|((uint32_t)rgb[i*3]<<16)|((uint32_t)rgb[i*3+1]<<8)|rgb[i*3+2];
+  (void)window;
+  const int ow=w*4,oh=h*4;
+  GLuint color=0;glGenTextures(1,&color);glBindTexture(GL_TEXTURE_2D,color);
+  glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,ow,oh,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+  pGenFramebuffers(1,&s_present_fbo);pBindFramebuffer(GL_FRAMEBUFFER,s_present_fbo);
+  pFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,color,0);
+  s_present_w=ow;s_present_h=oh;
+  uint8_t *out=malloc((size_t)ow*oh*3);
+  for(int display=0;out&&display<kDkc1DisplayCount;display++){
+    Dkc1GraphicsSettings s;Dkc1GraphicsDefault(&s);s.display=display;
+    Dkc1WindowsGraphicsDraw(src,w,h,w,&s);
+    pBindFramebuffer(GL_FRAMEBUFFER,s_present_fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT,1);
+    glReadPixels(0,0,ow,oh,GL_RGB,GL_UNSIGNED_BYTE,out);
+    char path[1024];snprintf(path,sizeof path,"%s/display-%d.ppm",dir,display);
+    FILE *o=fopen(path,"wb");if(!o)continue;
+    fprintf(o,"P6\n%d %d\n255\n",ow,oh);
+    for(int y=oh-1;y>=0;y--)fwrite(out+(size_t)y*ow*3,3,(size_t)ow,o);
+    fclose(o);
+  }
+  pBindFramebuffer(GL_FRAMEBUFFER,0);pDeleteFramebuffers(1,&s_present_fbo);
+  s_present_fbo=0;glDeleteTextures(1,&color);
+  free(out);free(rgb);free(src);
+}
 int Dkc1WindowsGraphicsTest(void){
   SDL_Window *window=SDL_CreateWindow("Synthetic graphics test",0,0,256,224,SDL_WINDOW_OPENGL|SDL_WINDOW_HIDDEN);
   if(!window||!Dkc1WindowsGraphicsInit(window))return 1;
+  if(getenv("DKC1_GRAPHICS_TEST_DUMP")){
+    DumpDisplayModes(window);
+    Dkc1WindowsGraphicsClose();SDL_DestroyWindow(window);
+    puts("GRAPHICS_DUMP_DONE");return 0;
+  }
   uint32_t pixels[256*224],copy[256*224];uint8_t rgb[256*224*3],repeat[256*224*3];
   for(int y=0;y<224;y++)for(int x=0;x<256;x++)pixels[y*256+x]=0xff000000u|((uint32_t)x<<16)|((uint32_t)y<<8)|(((x+y)&1)?80:180);
   memcpy(copy,pixels,sizeof copy);Dkc1GraphicsSettings s;Dkc1GraphicsDefault(&s);
-  for(int mode=0;mode<12;mode++){
-    s.display=mode>=9;s.upscaler=mode<4?mode:2;s.reconstruct_mode=mode<4?3:(mode-4)%5;
-    if(mode>=9)Dkc1CrtSettingsApplyPreset(&s.crt,mode-9);
+  for(int mode=0;mode<14;mode++){
+    s.display=mode>=12?mode-10:mode>=9;s.upscaler=mode<4?mode:2;s.reconstruct_mode=mode<4?3:(mode-4)%5;
+    if(mode>=9&&mode<12)Dkc1CrtSettingsApplyPreset(&s.crt,mode-9);
     Dkc1WindowsGraphicsDraw(pixels,256,224,256,&s);glReadPixels(0,0,256,224,GL_RGB,GL_UNSIGNED_BYTE,rgb);
     if(glGetError()!=GL_NO_ERROR)return 2;
     if(mode==0)for(int y=0;y<224;y++)for(int x=0;x<256;x++){
@@ -176,17 +239,17 @@ int Dkc1WindowsGraphicsTest(void){
     size_t bytes=(size_t)width*height*4;
     uint8_t *base=malloc(bytes),*current=malloc(bytes),*again=malloc(bytes);
     if(!base||!current||!again)return 5;
-    for(int mode=0;mode<12;mode++){
-      Dkc1GraphicsDefault(&s);s.display=mode>=9;
+    for(int mode=0;mode<14;mode++){
+      Dkc1GraphicsDefault(&s);s.display=mode>=12?mode-10:mode>=9;
       s.upscaler=mode<4?mode:kDkc1UpscalerReconstruct;
       s.reconstruct_mode=mode<4?3:(mode-4)%5;
-      if(mode>=9)Dkc1CrtSettingsApplyPreset(&s.crt,mode-9);
+      if(mode>=9&&mode<12)Dkc1CrtSettingsApplyPreset(&s.crt,mode-9);
       Dkc1WindowsGraphicsDraw(pixels,256,224,256,&s);
       glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,current);
       if(glGetError()!=GL_NO_ERROR)return 6;
       Dkc1WindowsGraphicsDraw(pixels,256,224,256,&s);
       glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,again);
-      if(memcmp(current,again,bytes)||memcmp(pixels,copy,sizeof copy))return 7;
+      if(memcmp(current,again,bytes)||memcmp(pixels,copy,sizeof copy)){fprintf(stderr,"graphics test: mode %d unstable at %dx%d\n",mode,width,height);return 7;}
       if(!mode)memcpy(base,current,bytes);
       /* Sharp bilinear and sharp-pixel reconstruction can match nearest at
        * an integer scale. CRT must visibly transform this source. */
@@ -199,5 +262,5 @@ int Dkc1WindowsGraphicsTest(void){
     memcpy(pixels,copy,sizeof copy);free(base);free(current);free(again);
   }
   Dkc1WindowsGraphicsClose();SDL_DestroyWindow(window);
-  puts("WINDOWS_GRAPHICS_PASS: 12 modes at native, 4x and fractional sizes; exact native RGB; stable repeats; immutable input; source invalidation");return 0;
+  puts("WINDOWS_GRAPHICS_PASS: 14 modes at native, 4x and fractional sizes; exact native RGB; stable repeats; immutable input; source invalidation");return 0;
 }

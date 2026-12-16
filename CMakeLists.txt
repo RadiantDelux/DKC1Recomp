@@ -205,8 +205,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "The DKC1 Linux frontend currently requires "
             "-DSNESRECOMP_SDL_BACKEND=SDL2")
     endif()
-    # Shares the macOS SDL host path without Metal: SDL_Renderer presents,
-    # CLOCK_MONOTONIC paces, and linux_platform.c supplies the UI hooks.
+    # Shares the macOS SDL host path without Metal: the Windows OpenGL
+    # presenter (SDL_Renderer as fallback) presents, CLOCK_MONOTONIC paces,
+    # and linux_platform.c supplies the UI hooks.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/windows_shaders.h
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_windows_shaders.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/runner/macos_graphics.metal
+            ${CMAKE_CURRENT_BINARY_DIR}/windows_shaders.h
+        DEPENDS scripts/generate_windows_shaders.py runner/macos_graphics.metal VERBATIM)
     add_executable(dkc1_linux
         ${DKC1_ENGINE_SOURCES}
         ${DKC1_SNESRECOMP_GEN_SOURCES}
@@ -222,8 +229,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         runner/desktop_filter.c
         runner/desktop_graphics.c
         runner/linux_platform.c
+        runner/windows_graphics.c
+        ${CMAKE_CURRENT_BINARY_DIR}/windows_shaders.h
         runner/sdl_host.c)
     target_include_directories(dkc1_linux PRIVATE
+        ${CMAKE_CURRENT_BINARY_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/runner
         ${CMAKE_CURRENT_SOURCE_DIR}/recomp
         ${SNESRECOMP_RUNNER_INCLUDE_DIRS}
@@ -237,8 +247,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         DKC1_BUILD_CONFIG="linux-${PROJECT_VERSION}")
     target_compile_options(dkc1_linux PRIVATE -Wno-unused-function)
     find_package(Threads REQUIRED)
+    find_package(OpenGL REQUIRED)
     target_link_libraries(dkc1_linux PRIVATE
-        ${SNESRECOMP_RUNNER_LIBRARIES} Threads::Threads m)
+        ${SNESRECOMP_RUNNER_LIBRARIES} Threads::Threads m OpenGL::GL)
     snesrecomp_target_sdl(dkc1_linux)
     set_target_properties(dkc1_linux PROPERTIES OUTPUT_NAME DKC1Recomp)
 endif()

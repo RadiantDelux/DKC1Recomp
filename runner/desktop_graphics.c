@@ -7,7 +7,7 @@ void Dkc1GraphicsDefault(Dkc1GraphicsSettings *s) {
   Dkc1CrtSettingsDefault(&s->crt);
 }
 void Dkc1GraphicsClamp(Dkc1GraphicsSettings *s) {
-  s->display=Clamp(s->display,0,1); s->upscaler=Clamp(s->upscaler,0,3);
+  s->display=Clamp(s->display,0,kDkc1DisplayCount-1); s->upscaler=Clamp(s->upscaler,0,3);
   s->screen=Clamp(s->screen,0,3); s->reconstruct_mode=Clamp(s->reconstruct_mode,0,4);
   s->strength=Clamp(s->strength,0,100); s->softness=Clamp(s->softness,0,100);
   s->shading=Clamp(s->shading,0,100); Dkc1CrtSettingsClamp(&s->crt);

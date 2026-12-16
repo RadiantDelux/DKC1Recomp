@@ -82,21 +82,38 @@ enum {
 };
 static uint8_t s_hud_oam_built[16];
 static uint8_t s_hud_oam_latched[16];
+/* HUD slots that stay where the game drew them instead of moving to an edge. */
+static uint8_t s_hud_oam_center_built[16];
+static uint8_t s_hud_oam_center_latched[16];
 static uint8_t s_hud_oam_latched_shadow[kHudOamShadowBytes];
+/* Full signed X of each OAM shadow slot, captured when the game stores its
+ * low byte. Past 448 columns the 9-bit OAM X cannot say on which side a
+ * sprite is; the value the game computed can. */
+static int16_t s_oam_full_x_built[128];
+static uint8_t s_oam_full_x_built_valid[16];
+static int16_t s_oam_full_x_latched[128];
+static uint8_t s_oam_full_x_latched_valid[16];
 
 static uint16_t Dkc1HudRead16(uint32_t off) {
   off &= 0x1ffffu;
   return (uint16_t)(g_ram[off] | (g_ram[(off + 1) & 0x1ffffu] << 8));
 }
 
-static bool Dkc1HudOamWriter(void) {
+enum { kHudWriterNone, kHudWriterEdge, kHudWriterCenter };
+
+static int Dkc1HudOamWriter(void) {
   extern const char *g_last_recomp_func;
   const char *fn = g_last_recomp_func;
   if (!fn)
-    return false;
+    return kHudWriterNone;
   /* $80:A3BD draws the banana counter; $B8:8789 the lives digits. */
   if (!strncmp(fn, "CODE_80A3BD", 11) || !strncmp(fn, "CODE_B88789", 11))
-    return true;
+    return kHudWriterEdge;
+  /* $80:A503 draws the overlay actors ($34-$72) straight from screen
+   * coordinates: collected KONG letters across the top and bananas flying to
+   * the counter. They stay where the game put them, centered. */
+  if (!strncmp(fn, "CODE_80A503", 11))
+    return kHudWriterCenter;
   /* $BB:AAFE is the generic actor draw. It holds the drawn actor's
    * graphics word ($0C69,x) in direct page $4C; the lives counter's DK head
    * is drawn when that word belongs to the lives-counter actor. */
@@ -105,26 +122,57 @@ static bool Dkc1HudOamWriter(void) {
     for (uint32_t actor = kHudActorFirst; actor <= kHudActorLast; actor += 2)
       if (Dkc1HudRead16(kHudActorId + actor) == kHudLivesCounterActorId &&
           Dkc1HudRead16(kHudActorGraphics + actor) == graphics)
-        return true;
+        return kHudWriterEdge;
   }
-  return false;
+  return kHudWriterNone;
 }
 
 static void Dkc1HudOamStore(uint32_t ram_off) {
   const uint32_t slot = (ram_off - kHudOamShadowBase) >> 2;
   if (slot >= 128)
     return;
+  /* The object renderers store X with an 8-bit accumulator (M set) whose
+   * hidden high byte still holds the high byte of the 16-bit screen X they
+   * computed. Word stores (X and Y together) and the off-screen parking pass
+   * leave other values there and are rejected by the range check. Sprites
+   * placed far past the view are kept too: decoded from 9 bits they would
+   * wrap back into the picture. Stores through the WMDATA port ($2180)
+   * reach this hook as well. */
+  if ((ram_off & 3) == 0) {
+    /* The banana renderer (CODE_B8B9B5) tags some X values with bit 15; a
+     * value in $8000-$EFFF is that tag over a positive X, not a negative X. */
+    const uint16_t a = g_cpu.A;
+    const int16_t full =
+        (a >= 0x8000 && a < 0xf000) ? (int16_t)(a & 0x7fff) : (int16_t)a;
+    const bool known = (g_cpu.P & 0x20) && (g_cpu.A & 0xff) == g_ram[ram_off] &&
+                       full >= -4096 && full < 4096;
+    s_oam_full_x_built[slot] = full;
+    if (known)
+      s_oam_full_x_built_valid[slot >> 3] |= (uint8_t)(1u << (slot & 7));
+    else
+      s_oam_full_x_built_valid[slot >> 3] &= (uint8_t)~(1u << (slot & 7));
+  }
   /* Last writer wins: a playfield store reclaims a former HUD slot. */
-  if (Dkc1HudOamWriter())
-    s_hud_oam_built[slot >> 3] |= (uint8_t)(1u << (slot & 7));
+  const int writer = Dkc1HudOamWriter();
+  const uint8_t bit = (uint8_t)(1u << (slot & 7));
+  if (writer != kHudWriterNone)
+    s_hud_oam_built[slot >> 3] |= bit;
   else
-    s_hud_oam_built[slot >> 3] &= (uint8_t)~(1u << (slot & 7));
+    s_hud_oam_built[slot >> 3] &= (uint8_t)~bit;
+  if (writer == kHudWriterCenter)
+    s_hud_oam_center_built[slot >> 3] |= bit;
+  else
+    s_hud_oam_center_built[slot >> 3] &= (uint8_t)~bit;
 }
 
 static void Dkc1HudOamReset(void) {
   memset(s_hud_oam_built, 0, sizeof s_hud_oam_built);
   memset(s_hud_oam_latched, 0, sizeof s_hud_oam_latched);
   memset(s_hud_oam_latched_shadow, 0, sizeof s_hud_oam_latched_shadow);
+  memset(s_oam_full_x_built_valid, 0, sizeof s_oam_full_x_built_valid);
+  memset(s_oam_full_x_latched_valid, 0, sizeof s_oam_full_x_latched_valid);
+  memset(s_hud_oam_center_built, 0, sizeof s_hud_oam_center_built);
+  memset(s_hud_oam_center_latched, 0, sizeof s_hud_oam_center_latched);
 }
 
 /* PPU OAM is the shadow DMA'd at the last NMI, i.e. the shadow latched at the
@@ -132,14 +180,23 @@ static void Dkc1HudOamReset(void) {
  * still matches that latched shadow entry. */
 static void Dkc1HudOamPublish(void) {
   uint8_t mask[16] = {0};
+  uint8_t center[16] = {0};
+  uint8_t full_x_valid[16] = {0};
   const uint8_t *oam = (const uint8_t *)g_ppu->oam;
   for (int slot = 0; slot < 128; slot++) {
-    if (!(s_hud_oam_latched[slot >> 3] & (1u << (slot & 7))))
+    const uint8_t bit = (uint8_t)(1u << (slot & 7));
+    if (memcmp(oam + slot * 4, s_hud_oam_latched_shadow + slot * 4, 4))
       continue;
-    if (!memcmp(oam + slot * 4, s_hud_oam_latched_shadow + slot * 4, 4))
-      mask[slot >> 3] |= (uint8_t)(1u << (slot & 7));
+    if (s_hud_oam_latched[slot >> 3] & bit)
+      mask[slot >> 3] |= bit;
+    if (s_hud_oam_center_latched[slot >> 3] & bit)
+      center[slot >> 3] |= bit;
+    if (s_oam_full_x_latched_valid[slot >> 3] & bit)
+      full_x_valid[slot >> 3] |= bit;
   }
   PpuSetWsHudOamMask(g_ppu, mask);
+  PpuSetWsHudOamCenterMask(g_ppu, center);
+  PpuWsSetOamFullX(g_ppu, s_oam_full_x_latched, full_x_valid);
   /* Whole picture; native x < 128 anchors left, x >= 129 anchors right. */
   PpuSetWsHudOamBand(g_ppu, kDkc1VideoHeight, 128, 129);
   PpuSetWidescreenHudAlwaysVisible(g_ppu, true);
@@ -147,8 +204,14 @@ static void Dkc1HudOamPublish(void) {
 
 static void Dkc1HudOamLatch(void) {
   memcpy(s_hud_oam_latched, s_hud_oam_built, sizeof s_hud_oam_latched);
+  memcpy(s_hud_oam_center_latched, s_hud_oam_center_built,
+         sizeof s_hud_oam_center_latched);
   memcpy(s_hud_oam_latched_shadow, g_ram + kHudOamShadowBase,
          sizeof s_hud_oam_latched_shadow);
+  memcpy(s_oam_full_x_latched, s_oam_full_x_built,
+         sizeof s_oam_full_x_latched);
+  memcpy(s_oam_full_x_latched_valid, s_oam_full_x_built_valid,
+         sizeof s_oam_full_x_latched_valid);
 }
 
 static void Dkc1Initialize(void) {
@@ -338,9 +401,17 @@ const RtlGameInfo *Dkc1GameInfo(void) {
 }
 
 void Dkc1BeginDrawing(uint8_t *pixels, size_t pitch) {
+  /* The SNES fetches at most 32 sprites / 34 slivers per line and drops the
+   * rest, which makes crowded lines flicker or lose sprites. The recomp has no
+   * such limit, so it is off unless DKC1_SPRITE_LIMITS=1 asks for the
+   * authentic behaviour (with the widescreen budget on top of it). */
+  const char *limits = getenv("DKC1_SPRITE_LIMITS");
+  const bool authentic_limits = limits && limits[0] == '1';
   PpuBeginDrawing(g_ppu, pixels, pitch,
                   kPpuRenderFlags_NewRenderer |
-                      kPpuRenderFlags_WidescreenSpriteBudget);
+                      (authentic_limits
+                           ? kPpuRenderFlags_WidescreenSpriteBudget
+                           : kPpuRenderFlags_NoSpriteLimits));
   const char *provenance = getenv("DKC1_WS_PROVENANCE");
   WsShadowDebugSetProvenanceEnabled(
       provenance && *provenance && *provenance != '0');
@@ -1453,6 +1524,113 @@ static bool Dkc1FindVerticalBoundarySource(
   return true;
 }
 
+static int Dkc1PeekLayerHoldBias(int layer, int terrain, int bias);
+/* Diagnostic only: which check last refused the widescreen shadow, so a
+ * long in-level fallback to the centered 4:3 view can be explained from the
+ * log (see Dkc1NoteCenteredFallback). The value is the check's source line. */
+static int s_ws_reject_site;
+
+/* Terrain hold. The edge policy derives its bias from the cartridge camera
+ * ($088B), but the terrain's real scroll trails that camera by a varying
+ * 0-3 pixels, so camera-based bias made a held view wobble. While held the
+ * terrain is pinned to the scroll it had when the hold began; the result is
+ * also the presentation bias for sprites and the shadow, so sprites keep
+ * the cartridge's own relation to the terrain. Any leftover offset on
+ * release is spread over the next camera travel instead of snapping. */
+enum { kDkc1HoldEaseTravel = 64 };
+static bool s_terrain_hold_active;
+static uint16_t s_terrain_hold_scroll;
+static float s_terrain_hold_ease;
+static uint16_t s_terrain_prev_scroll;
+static bool s_terrain_prev_valid;
+static int s_terrain_travel;
+
+static int Dkc1WrapDelta1024(uint16_t now, uint16_t before) {
+  int delta = (int)((now - before) & 0x3ffu);
+  return delta >= 0x200 ? delta - 0x400 : delta;
+}
+
+static int Dkc1RoundEase(float e) {
+  return (int)(e < 0 ? e - 0.5f : e + 0.5f);
+}
+
+static float Dkc1DecayEase(float e) {
+  const float keep = 1.0f - (float)s_terrain_travel / kDkc1HoldEaseTravel;
+  e *= keep > 0.0f ? keep : 0.0f;
+  return e > -0.5f && e < 0.5f ? 0.0f : e;
+}
+
+static void Dkc1ResetTerrainHold(void) {
+  s_terrain_hold_active = false;
+  s_terrain_hold_ease = 0.0f;
+  s_terrain_prev_valid = false;
+  s_terrain_travel = 0;
+}
+
+static int Dkc1StabilizeTerrainBias(int bias, uint16_t scroll) {
+  s_terrain_travel = s_terrain_prev_valid
+      ? abs(Dkc1WrapDelta1024(scroll, s_terrain_prev_scroll)) : 0;
+  if (s_terrain_travel > 64)
+    s_terrain_travel = 64;
+  s_terrain_prev_scroll = scroll;
+  s_terrain_prev_valid = true;
+  if (bias != 0) {
+    if (!s_terrain_hold_active) {
+      s_terrain_hold_scroll =
+          (uint16_t)(scroll + bias + Dkc1RoundEase(s_terrain_hold_ease));
+      s_terrain_hold_ease = 0.0f;
+      s_terrain_hold_active = true;
+    }
+    int out = Dkc1WrapDelta1024(s_terrain_hold_scroll, scroll);
+    /* A real camera jump (respawn, warp) re-pins instead of dragging. */
+    if (abs(out - bias) > 16) {
+      s_terrain_hold_scroll = (uint16_t)(scroll + bias);
+      out = bias;
+    }
+    return out;
+  }
+  if (s_terrain_hold_active) {
+    s_terrain_hold_ease =
+        (float)Dkc1WrapDelta1024(s_terrain_hold_scroll, scroll);
+    s_terrain_hold_active = false;
+  }
+  const int out = Dkc1RoundEase(s_terrain_hold_ease);
+  s_terrain_hold_ease = Dkc1DecayEase(s_terrain_hold_ease);
+  return out;
+}
+
+/* Report a gameplay fallback to the centered 4:3 view that lasts longer
+ * than half a second. Short ones are expected (level entry fade, respawn);
+ * a long one during play means a shadow check kept refusing, and the
+ * reject site says which. */
+static void Dkc1NoteCenteredFallback(bool centered, uint8_t wide_layer_mask) {
+  static uint32_t run;
+  static uint32_t start_frame;
+  static int start_site;
+  const bool gameplay = Dkc1ReadWram16(0x0032) == 0 && wide_layer_mask != 0;
+  if (!centered || !gameplay) {
+    if (run > 30)
+      fprintf(stderr,
+              "widescreen: centered 4:3 fallback for %u frames from frame %u "
+              "(level %04x, camera %u, reject site %d)\n",
+              run, start_frame, Dkc1ReadWram16(0x003e),
+              Dkc1ReadWram16(0x088b), start_site);
+    run = 0;
+    return;
+  }
+  if (run == 0) {
+    start_frame = snes_frame_counter;
+    start_site = s_ws_reject_site;
+  }
+  run++;
+  if (run == 31)
+    fprintf(stderr,
+            "widescreen: centered 4:3 fallback started at frame %u "
+            "(level %04x, camera %u, reject site %d)\n",
+            start_frame, Dkc1ReadWram16(0x003e), Dkc1ReadWram16(0x088b),
+            s_ws_reject_site);
+}
+
 static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
                                         int presentation_bias,
                                         bool cartridge_stream_ready,
@@ -1505,7 +1683,7 @@ static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
                             upper_bound - lower_bound >= minimum_span;
   if (trace) trace->bounds_ready = bounds_ready;
   if (!bounds_ready)
-    return false;
+    { s_ws_reject_site = 1650; return false; }
 
   const int keep_tiles = Dkc1VideoExtra() / 8 + 2;
   bool candidate_valid[2] = {false, false};
@@ -1517,9 +1695,21 @@ static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
     const uint8_t bit = (uint8_t)(1u << layer);
     if (!(layer_mask & bit))
       continue;
+    /* Unwrap the biased scroll around the biased camera: with wide margins
+     * the bias alone can exceed half the 1024-pixel scroll period, and an
+     * unbiased anchor would then resolve the wrong period. */
+    /* A parallax plane is presented with its own hold offset (see
+     * Dkc1LayerHoldBias), so its margins must be resolved with that same
+     * offset or the cached margin slides against the rendered plane. */
+    const int layer_bias =
+        layer == terrain_layer
+            ? presentation_bias
+            : Dkc1PeekLayerHoldBias(layer, terrain_layer, presentation_bias);
     if (layer == terrain_layer) {
+      const int64_t biased_camera_x = (int64_t)camera_x + presentation_bias;
       candidate_world_x[layer] = Dkc1VideoUnwrapPpuScroll(
-          (uint16_t)(g_ppu->hScroll[layer] + presentation_bias), camera_x);
+          (uint16_t)(g_ppu->hScroll[layer] + presentation_bias),
+          biased_camera_x > 0 ? (uint32_t)biased_camera_x : 0u);
       candidate_world_y[layer] = Dkc1VideoUnwrapPpuScroll(
           (uint16_t)g_ppu->vScroll[layer], camera_y);
     } else {
@@ -1528,7 +1718,7 @@ static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
       const uint32_t anchor_y = s_ws_origin_valid[layer]
                                     ? s_ws_world_y[layer] : camera_y;
       candidate_world_x[layer] = Dkc1VideoUnwrapPpuScroll(
-          (uint16_t)(g_ppu->hScroll[layer] + presentation_bias), anchor_x);
+          (uint16_t)(g_ppu->hScroll[layer] + layer_bias), anchor_x);
       candidate_world_y[layer] = Dkc1VideoUnwrapPpuScroll(
           (uint16_t)g_ppu->vScroll[layer], anchor_y);
     }
@@ -1536,8 +1726,10 @@ static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
      * does not change the 256-pixel strip the cartridge populated in VRAM.
      * Resolve that authentic strip independently so stale rolling-map
      * headroom cannot be captured under shifted world coordinates. */
+    const int64_t unbiased_x =
+        (int64_t)candidate_world_x[layer] - layer_bias;
     capture_world_x[layer] = Dkc1VideoUnwrapPpuScroll(
-        g_ppu->hScroll[layer], candidate_world_x[layer]);
+        g_ppu->hScroll[layer], unbiased_x > 0 ? (uint32_t)unbiased_x : 0u);
     capture_world_y[layer] = Dkc1VideoUnwrapPpuScroll(
         g_ppu->vScroll[layer], candidate_world_y[layer]);
     candidate_valid[layer] = true;
@@ -1551,7 +1743,7 @@ static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
 
   if (terrain_layer < 0 || terrain_layer >= 2 ||
       !candidate_valid[terrain_layer] || PPU_bigTiles(g_ppu, terrain_layer))
-    return false;
+    { s_ws_reject_site = 1710; return false; }
 
   /* Phase 1 is read-only: score the native rolling tilemap before any call
    * into WsShadow or mutation of retained world origins. */
@@ -1691,7 +1883,7 @@ static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
       if (stream_bootstrap_rejected)
         *stream_bootstrap_rejected = true;
     }
-    return false;
+    { s_ws_reject_site = 1850; return false; }
   }
 
   uint32_t shadow_world_x[2] = {0, 0};
@@ -1741,13 +1933,13 @@ static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
       const uint64_t wanted_hi = max_x + x_right_pad;
       const uint64_t capacity_x = (uint64_t)kWsShadowXTiles * 8u;
       if (wanted_hi - wanted_lo >= capacity_x)
-        return false;
+        { s_ws_reject_site = 1900; return false; }
       uint64_t base_x = wanted_lo & ~UINT64_C(0x1ff);
       if (wanted_hi - base_x > capacity_x) {
         const uint64_t minimum_base = wanted_hi - capacity_x;
         base_x = (minimum_base + 0x1ffu) & ~UINT64_C(0x1ff);
         if (base_x > wanted_lo)
-          return false;
+          { s_ws_reject_site = 1906; return false; }
       }
       uint64_t min_y = candidate_world_y[layer];
       if (capture_world_y[layer] < min_y) min_y = capture_world_y[layer];
@@ -1761,7 +1953,7 @@ static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
         candidate_world_y[layer] < s_ws_shadow_origin_y[layer] ||
         capture_world_x[layer] < s_ws_shadow_origin_x[layer] ||
         capture_world_y[layer] < s_ws_shadow_origin_y[layer])
-      return false;
+      { s_ws_reject_site = 1920; return false; }
     shadow_world_x[layer] =
         candidate_world_x[layer] - s_ws_shadow_origin_x[layer];
     shadow_world_y[layer] =
@@ -1780,7 +1972,7 @@ static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
         last_y >= (uint64_t)kWsShadowYTiles * 8u ||
         capture_last_x >= (uint64_t)kWsShadowXTiles * 8u ||
         capture_last_y >= (uint64_t)kWsShadowYTiles * 8u)
-      return false;
+      { s_ws_reject_site = 1939; return false; }
   }
   if (trace) {
     memcpy(trace->shadow_origin_valid, s_ws_shadow_origin_valid,
@@ -2169,11 +2361,166 @@ static bool Dkc1DebugForceWidescreenFallback(void) {
    * across a soft fallback without modifying cartridge state. */
   const char *setting = getenv("DKC1_WS_FORCE_FALLBACK_FRAME");
   if (!setting || !*setting)
-    return false;
+    { s_ws_reject_site = 2328; return false; }
   char *end = NULL;
   const long requested = strtol(setting, &end, 0);
   return end && *end == '\0' && requested >= 0 &&
          requested == snes_frame_counter;
+}
+
+/* Parallax-aware presentation bias. While the view is held at a level wall,
+ * the presentation bias cancels the camera's travel for the terrain layer.
+ * A parallax plane scrolls at its own fraction of that travel, so it needs
+ * the same fraction of the bias or it slides the other way while the
+ * terrain stands still. The fraction is measured per layer and scanline
+ * (HDMA bands differ) from the cartridge's own scroll deltas. */
+enum { kDkc1ParallaxLines = 225 };
+static uint16_t s_parallax_prev[4][kDkc1ParallaxLines];
+static bool s_parallax_prev_valid[kDkc1ParallaxLines];
+static float s_parallax_layer_sum[4][kDkc1ParallaxLines];
+static float s_parallax_terrain_sum[4][kDkc1ParallaxLines];
+
+static int Dkc1ScrollDelta(uint16_t now, uint16_t before) {
+  int delta = (int)((now - before) & 0x3ffu);
+  return delta >= 0x200 ? delta - 0x400 : delta;
+}
+
+static void Dkc1TrackLayerParallax(int line, int terrain, bool active) {
+  if (!active) {
+    s_parallax_prev_valid[line] = false;
+    return;
+  }
+  if (s_parallax_prev_valid[line]) {
+    const int dt = Dkc1ScrollDelta(g_ppu->hScroll[terrain],
+                                   s_parallax_prev[terrain][line]);
+    if (dt != 0 && dt > -64 && dt < 64) {
+      /* Accumulate in the direction of travel so the denominator only grows,
+       * and drop samples where a plane jumped (HDMA band or tile rebase)
+       * rather than scrolled. */
+      const int sign = dt > 0 ? 1 : -1;
+      const int adt = dt * sign;
+      for (int layer = 0; layer < 4; layer++) {
+        const int dl = Dkc1ScrollDelta(g_ppu->hScroll[layer],
+                                       s_parallax_prev[layer][line]) * sign;
+        if (dl < -1 || dl > adt + adt / 2 + 1)
+          continue;
+        s_parallax_layer_sum[layer][line] =
+            s_parallax_layer_sum[layer][line] * 0.95f + (float)dl;
+        s_parallax_terrain_sum[layer][line] =
+            s_parallax_terrain_sum[layer][line] * 0.95f + (float)adt;
+      }
+    }
+  }
+  for (int layer = 0; layer < 4; layer++)
+    s_parallax_prev[layer][line] = g_ppu->hScroll[layer];
+  s_parallax_prev_valid[line] = true;
+}
+
+/* While the view is held at a wall the presented camera does not move, so a
+ * background plane should not move either. Recomputing ratio*bias every frame
+ * rounds differently from the cartridge's own integer parallax steps and
+ * makes the plane tremble, so instead each plane is pinned to the position it
+ * had when the hold began (the parallax estimate only seeds that first
+ * offset). On release the leftover offset eases out over a few frames rather
+ * than snapping. */
+static bool s_hold_active[kDkc1ParallaxLines];
+static uint16_t s_hold_scroll[4][kDkc1ParallaxLines];
+static float s_hold_ease[4][kDkc1ParallaxLines];
+static uint16_t s_hold_prev[4][kDkc1ParallaxLines];
+static uint16_t s_hold_still[kDkc1ParallaxLines];
+
+static int Dkc1EstimateParallaxBias(int line, int layer, int bias);
+
+static void Dkc1ResetLayerHold(void) {
+  memset(s_hold_active, 0, sizeof(s_hold_active));
+  memset(s_hold_ease, 0, sizeof(s_hold_ease));
+}
+
+/* Called once per line before the bias is applied; fills out[4]. */
+static void Dkc1LayerHoldBias(int line, int terrain, int bias, int out[4]) {
+  if (s_terrain_hold_active) {
+    if (!s_hold_active[line]) {
+      for (int layer = 0; layer < 4; layer++) {
+        const int b = layer == terrain
+                          ? bias
+                          : Dkc1EstimateParallaxBias(line, layer, bias) +
+                                (int)(s_hold_ease[layer][line] +
+                                      (s_hold_ease[layer][line] < 0 ? -0.5f
+                                                                    : 0.5f));
+        s_hold_scroll[layer][line] =
+            (uint16_t)(g_ppu->hScroll[layer] + b);
+        s_hold_ease[layer][line] = 0.0f;
+      }
+      s_hold_active[line] = true;
+      s_hold_still[line] = 0;
+      for (int layer = 0; layer < 4; layer++)
+        s_hold_prev[layer][line] = g_ppu->hScroll[layer];
+    }
+    /* A plane that keeps moving long after the camera stopped is moving on
+     * its own (drifting clouds, water), not with the camera: carry its pin
+     * along so a held view does not freeze it. DKC's parallax planes catch
+     * up with a resting camera for a few frames, so only motion after half
+     * a second of stillness counts. */
+    if (g_ppu->hScroll[terrain] == s_hold_prev[terrain][line]) {
+      if (s_hold_still[line] < 0xffff) s_hold_still[line]++;
+    } else {
+      s_hold_still[line] = 0;
+    }
+    for (int layer = 0; layer < 4; layer++) {
+      const int drift = Dkc1ScrollDelta(g_ppu->hScroll[layer],
+                                        s_hold_prev[layer][line]);
+      if (layer != terrain && s_hold_still[line] > 30 && drift != 0 &&
+          drift > -16 && drift < 16)
+        s_hold_scroll[layer][line] =
+            (uint16_t)(s_hold_scroll[layer][line] + drift);
+      s_hold_prev[layer][line] = g_ppu->hScroll[layer];
+    }
+    for (int layer = 0; layer < 4; layer++)
+      out[layer] = layer == terrain
+                       ? bias
+                       : Dkc1ScrollDelta(s_hold_scroll[layer][line],
+                                         g_ppu->hScroll[layer]);
+    return;
+  }
+  for (int layer = 0; layer < 4; layer++) {
+    if (s_hold_active[line] && layer != terrain)
+      s_hold_ease[layer][line] = (float)Dkc1ScrollDelta(
+          s_hold_scroll[layer][line], g_ppu->hScroll[layer]);
+    if (layer == terrain) {
+      out[layer] = bias;
+      continue;
+    }
+    const float e = s_hold_ease[layer][line];
+    out[layer] = Dkc1RoundEase(e);
+    s_hold_ease[layer][line] = Dkc1DecayEase(e);
+  }
+  s_hold_active[line] = false;
+}
+
+/* The offset Dkc1LayerHoldBias will give a plane on line 0 this frame,
+ * without changing any hold state. */
+static int Dkc1PeekLayerHoldBias(int layer, int terrain, int bias) {
+  if (layer == terrain || layer < 0 || layer >= 4)
+    return bias;
+  /* Held, or the release frame: the pinned plane's offset. */
+  if (s_hold_active[0])
+    return Dkc1ScrollDelta(s_hold_scroll[layer][0], g_ppu->hScroll[layer]);
+  const int ease = Dkc1RoundEase(s_hold_ease[layer][0]);
+  if (s_terrain_hold_active)
+    return Dkc1EstimateParallaxBias(0, layer, bias) + ease;
+  return ease;
+}
+
+static int Dkc1EstimateParallaxBias(int line, int layer, int bias) {
+  /* Seed the estimate with DKC's usual half-speed plane, weighted like two
+   * pixels of camera travel, so the very first frame of motion is steady
+   * while measured travel takes over almost at once. */
+  const float t = s_parallax_terrain_sum[layer][line] + 2.0f;
+  float ratio = (s_parallax_layer_sum[layer][line] + 1.0f) / t;
+  if (ratio < 0.0f) ratio = 0.0f;
+  if (ratio > 1.0f) ratio = 1.0f;
+  const float scaled = (float)bias * ratio;
+  return (int)(scaled < 0.0f ? scaled - 0.5f : scaled + 0.5f);
 }
 
 void Dkc1DrawPpuFrame(void) {
@@ -2226,8 +2573,18 @@ void Dkc1DrawPpuFrame(void) {
    * logos and fixed screens can temporarily retain the same PPU shape. Build
    * and calibrate the world-keyed shadow first, then widen only a proven
    * level layout. This prevents stale gameplay/logo data in the margins. */
-  const int presentation_bias =
+  int presentation_bias =
       wide_layer_mask != 0 ? Dkc1WidescreenPresentationBias() : 0;
+  if (wide_layer_mask != 0) {
+    int hold_terrain = Dkc1VideoTerrainLayer(wide_layer_mask, g_ppu->bgXsc,
+                                             Dkc1ReadWram16(0x1b13));
+    if (hold_terrain < 0)
+      hold_terrain = 0;
+    presentation_bias = Dkc1StabilizeTerrainBias(
+        presentation_bias, g_ppu->hScroll[hold_terrain]);
+  } else {
+    Dkc1ResetTerrainHold();
+  }
   Dkc1EdgePresentation edge;
   Dkc1WidescreenPresentation(&edge);
   const Dkc1EdgePolicy edge_policy = Dkc1VideoGetEdgePolicy();
@@ -2267,7 +2624,7 @@ void Dkc1DrawPpuFrame(void) {
   PpuSetWidescreenBg3Widen(g_ppu, 0);
   if (extend_world) {
     Dkc1VideoSetPresentationBias(presentation_bias);
-    PpuSetExtraSpace(g_ppu, (uint8_t)Dkc1VideoExtra());
+    PpuSetExtraSpace(g_ppu, (uint16_t)Dkc1VideoExtra());
     /* Under bars a side whose margin would run past the authored level is
      * clamped; the other policies keep both margins. */
     PpuSetExtraSideSpace(g_ppu, edge.left, edge.right,
@@ -2315,18 +2672,27 @@ void Dkc1DrawPpuFrame(void) {
     if (edge_policy == kDkc1EdgeReflect && edge.beyond_extent) {
       const int terrain_layer = Dkc1VideoTerrainLayer(
           wide_layer_mask, g_ppu->bgXsc, Dkc1ReadWram16(0x1b13));
-      if (terrain_layer >= 0)
+      if (terrain_layer >= 0) {
         PpuSetWidescreenLayerMirrorAxis(g_ppu, (uint8_t)terrain_layer,
                                         edge.left_axis, edge.right_axis);
+        /* A mirror copies authored landmarks backwards (DK's house sign
+         * reads "K.D"); leave the terrain empty there by default so only the
+         * parallax background continues. DKC1_WS_EDGE_MIRROR=1 restores it. */
+        const char *mirror = getenv("DKC1_WS_EDGE_MIRROR");
+        PpuSetWidescreenLayerAxisBlank(g_ppu, (uint8_t)terrain_layer,
+                                       !(mirror && mirror[0] == '1'));
+      }
     }
     trace.render_layer_mask = render_mask;
     trace.repeat_layer_mask = repeat_mask;
     trace.edge_extension = true;
+    Dkc1NoteCenteredFallback(false, wide_layer_mask);
     /* Preserve the cartridge adapter's previous one-frame fallback gate.
      * Rescuing host pixels must not silently widen activation on this frame. */
     Dkc1VideoSetTerrainReady(!cache_rebased);
   } else if (Dkc1VideoIsWidescreen()) {
     trace.centered_fallback = true;
+    Dkc1NoteCenteredFallback(true, wide_layer_mask);
     Dkc1RejectWidescreenShadow();
     /* Pillarbox fixed screens (logos, map, title): clear the host row and
      * center the authentic 256 columns. */
@@ -2334,7 +2700,7 @@ void Dkc1DrawPpuFrame(void) {
     for (int y = 0; y < kDkc1VideoHeight; y++)
       memset(g_ppu->renderBuffer + (size_t)y * g_ppu->renderPitch,
              0, row_bytes);
-    PpuSetExtraSpaceCentered(g_ppu, (uint8_t)Dkc1VideoExtra());
+    PpuSetExtraSpaceCentered(g_ppu, (uint16_t)Dkc1VideoExtra());
     PpuSetWidescreenPresentationXBias(g_ppu, 0);
     if (stream_bootstrap_rejected) {
       /* The old renderer enabled widened gameplay culls after observing the
@@ -2361,11 +2727,20 @@ void Dkc1DrawPpuFrame(void) {
       SimpleHdma_Init(&channels[channel], &g_dma->channel[channel]);
   }
 
+  int bias_terrain = Dkc1VideoTerrainLayer(wide_layer_mask, g_ppu->bgXsc,
+                                           Dkc1ReadWram16(0x1b13));
+  if (bias_terrain < 0)
+    bias_terrain = 0;
+  int line_bias[4] = {0, 0, 0, 0};
   for (int line = 0; line <= 224; line++) {
-    if (extend_world && presentation_bias != 0) {
+    Dkc1TrackLayerParallax(line, bias_terrain, extend_world);
+    if (extend_world) {
+      Dkc1LayerHoldBias(line, bias_terrain, presentation_bias, line_bias);
       for (int layer = 0; layer < 4; layer++)
         g_ppu->hScroll[layer] =
-            (uint16_t)(g_ppu->hScroll[layer] + presentation_bias);
+            (uint16_t)(g_ppu->hScroll[layer] + line_bias[layer]);
+    } else if (line == 0) {
+      Dkc1ResetLayerHold();
     }
     /* The fast renderer implements only modes 1, 2, 3 and 7 and draws any
      * other mode as Mode 7. The boot sequence switches its bottom lines to
@@ -2378,10 +2753,10 @@ void Dkc1DrawPpuFrame(void) {
       g_ppu->renderFlags &= ~(uint32_t)kPpuRenderFlags_NewRenderer;
     ppu_runLine(g_ppu, line);
     g_ppu->renderFlags = render_flags;
-    if (extend_world && presentation_bias != 0) {
+    if (extend_world) {
       for (int layer = 0; layer < 4; layer++)
         g_ppu->hScroll[layer] =
-            (uint16_t)(g_ppu->hScroll[layer] - presentation_bias);
+            (uint16_t)(g_ppu->hScroll[layer] - line_bias[layer]);
     }
     for (int channel = 0; channel < 8; channel++) {
       if (active[channel]) SimpleHdma_DoLine(&channels[channel]);

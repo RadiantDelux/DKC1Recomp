@@ -156,7 +156,8 @@ int main(int argc, char **argv) {
     long width = strtol(render_width, &end, 10);
     if (*end || width < kDkc1VideoNativeWidth || width > kDkc1VideoMaxWidth ||
         !Dkc1VideoSetRenderWidth((int)width)) {
-      fprintf(stderr, "DKC1_RENDER_WIDTH must be an even width in 256..448\n");
+      fprintf(stderr, "DKC1_RENDER_WIDTH must be an even width in 256..%d\n",
+              kDkc1VideoMaxWidth);
       free(rom);
       return 2;
     }

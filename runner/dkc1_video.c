@@ -295,6 +295,18 @@ uint16_t Dkc1VideoExpandCullSpan(uint16_t native_span) {
                     (Dkc1VideoTerrainReady() ? 2 * g_ws_extra : 0));
 }
 
+uint16_t Dkc1VideoExpandCullRight(uint16_t native_margin) {
+  int margin = native_margin;
+  if (Dkc1VideoTerrainReady())
+    margin += g_ws_extra + s_presentation_bias;
+  return (uint16_t)(margin < 0 ? 0 : margin);
+}
+
+uint16_t Dkc1VideoObjectScannerCullRight(uint16_t native_margin) {
+  return Dkc1MarginProxyEnabled()
+             ? native_margin : Dkc1VideoExpandCullRight(native_margin);
+}
+
 uint16_t Dkc1VideoObjectScannerCullLeft(uint16_t native_margin) {
   return Dkc1MarginProxyEnabled()
              ? native_margin : Dkc1VideoExpandCullLeft(native_margin);
@@ -1024,7 +1036,7 @@ bool Dkc1VideoPrepareType5ChildRetry(struct CpuState *cpu) {
       0x0008u);
   const uint16_t layer_x = cpu_read16(cpu, cpu->DB, 0x088bu);
   const uint16_t right =
-      (uint16_t)(layer_x + Dkc1VideoExpandCullLeft(0x0120u));
+      (uint16_t)(layer_x + Dkc1VideoExpandCullRight(0x0120u));
   if (right < cpu_read16(
                   cpu, cpu->DB, (uint16_t)(first_child + 0x0002u)))
     return false;
