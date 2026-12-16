@@ -45,6 +45,10 @@
 #ifdef _WIN32
 #include "windows_compat.h"
 #include "windows_platform.h"
+#elif defined(__linux__)
+#include "linux_compat.h"
+#include <pthread.h>
+#include <unistd.h>
 #else
 #include <mach/mach_time.h>
 #include <pthread.h>
@@ -591,6 +595,8 @@ static int PacingLogWriteHeader(Dkc1PacingLog *log,
           "\"test_stall_frame\":%ld,\"test_stall_ms\":%u}\n",
 #ifdef _WIN32
           "windows", refresh_hz, refresh_hz, "QueryPerformanceCounter",
+#elif defined(__linux__)
+          "linux", refresh_hz, refresh_hz, "CLOCK_MONOTONIC",
 #else
           "macos", refresh_hz, refresh_hz,
           s_display_link_active ? "CADisplayLink" : "mach_absolute_time",
@@ -1026,6 +1032,8 @@ static bool InitVideo(void) {
 static void InitDisplayLink(void) {
 #ifdef _WIN32
   return; /* QPC owns emulation cadence; Windows uses the OpenGL presenter. */
+#elif defined(__linux__)
+  return; /* CLOCK_MONOTONIC owns cadence; Linux presents with SDL_Renderer. */
 #else
   SDL_SysWMinfo window_info;
   SDL_VERSION(&window_info.version);
@@ -1837,6 +1845,8 @@ static void OpenPauseMenu(int graphics_page) {
   int resume=Dkc1MacShowPauseMenu(
 #ifdef _WIN32
       window.info.win.window,
+#elif defined(__linux__)
+      s_window,
 #else
       window.info.cocoa.window,
 #endif
@@ -2175,9 +2185,9 @@ int main(int argc, char **argv) {
   dma_set_zero_size_vram_noop(1);
 #endif
   }
-#ifndef _WIN32
+#if defined(__APPLE__)
   (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-#else
+#elif defined(_WIN32)
   SDL_SetHint("SDL_WINDOWS_DPI_AWARENESS","permonitorv2");
 #endif
   /* A native macOS fullscreen Space constrains SDL to the panel's inset safe

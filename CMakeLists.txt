@@ -8,6 +8,10 @@ project(dkc1_port
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Strict C11 hides POSIX declarations (popen, readlink) in glibc headers.
+    add_compile_definitions(_GNU_SOURCE)
+endif()
 
 execute_process(
     COMMAND git rev-parse --short HEAD
@@ -43,7 +47,8 @@ endif()
 if(NOT DEFINED SNESRECOMP_ROOT)
     set(SNESRECOMP_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/snesrecomp)
 endif()
-if((APPLE OR WIN32) AND NOT DEFINED SNESRECOMP_SDL_BACKEND)
+if((APPLE OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+   AND NOT DEFINED SNESRECOMP_SDL_BACKEND)
     # The DKC1 macOS frontend currently uses SDL2's queued-audio API. Keep
     # this project on the engine's explicit compatibility backend until its
     # SDL3 audio-stream equivalent is implemented and validated.
@@ -192,6 +197,50 @@ if(APPLE)
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
         XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO")
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT SNESRECOMP_SDL_BACKEND STREQUAL "SDL2")
+        message(FATAL_ERROR
+            "The DKC1 Linux frontend currently requires "
+            "-DSNESRECOMP_SDL_BACKEND=SDL2")
+    endif()
+    # Shares the macOS SDL host path without Metal: SDL_Renderer presents,
+    # CLOCK_MONOTONIC paces, and linux_platform.c supplies the UI hooks.
+    add_executable(dkc1_linux
+        ${DKC1_ENGINE_SOURCES}
+        ${DKC1_SNESRECOMP_GEN_SOURCES}
+        ${DKC1_RUNNER_SOURCES}
+        runner/headless_host.c
+        runner/dkc1_haptics.c
+        runner/dkc1_msu1.c
+        runner/desktop_audio_rate.c
+        runner/desktop_rewind.c
+        runner/desktop_input.c
+        runner/desktop_refresh.c
+        runner/desktop_crt.c
+        runner/desktop_filter.c
+        runner/desktop_graphics.c
+        runner/linux_platform.c
+        runner/sdl_host.c)
+    target_include_directories(dkc1_linux PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/runner
+        ${CMAKE_CURRENT_SOURCE_DIR}/recomp
+        ${SNESRECOMP_RUNNER_INCLUDE_DIRS}
+        ${SNESRECOMP_ROOT}/runner/src/desktop)
+    target_compile_definitions(dkc1_linux PRIVATE
+        SNESRECOMP_TRACE=0
+        SNESRECOMP_REVERSE_DEBUG=0
+        SNESRECOMP_EXTERNAL_RAM_ROUTINE_GUARDS=1
+        SYSTEM_VOLUME_MIXER_AVAILABLE=0
+        DKC1_BUILD_COMMIT="${DKC1_BUILD_COMMIT}"
+        DKC1_BUILD_CONFIG="linux-${PROJECT_VERSION}")
+    target_compile_options(dkc1_linux PRIVATE -Wno-unused-function)
+    find_package(Threads REQUIRED)
+    target_link_libraries(dkc1_linux PRIVATE
+        ${SNESRECOMP_RUNNER_LIBRARIES} Threads::Threads m)
+    snesrecomp_target_sdl(dkc1_linux)
+    set_target_properties(dkc1_linux PROPERTIES OUTPUT_NAME DKC1Recomp)
 endif()
 
 if(WIN32)

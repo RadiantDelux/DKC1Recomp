@@ -136,6 +136,27 @@ wall, black past the wall, or the earlier inward clamp. The headless validator a
 count and supports deterministic input playback and private frame/state
 captures; its environment variables are documented in `docs/BRINGUP.md`.
 
+### Linux
+
+Install CMake, Ninja, a C compiler, and SDL2 development files, generate the
+private sources once with the verified ROM, then build:
+
+```sh
+python3 scripts/generate_snesrecomp.py --rom "/path/to/Donkey Kong Country (USA).sfc"
+cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/linux --target dkc1_linux --parallel
+./build/linux/DKC1Recomp "/path/to/Donkey Kong Country (USA).sfc"
+```
+
+The Linux host shares the macOS SDL frontend without Metal: SDL_Renderer
+presents and `CLOCK_MONOTONIC` paces emulation at 60 Hz. Without a ROM
+argument it reuses the last verified ROM or opens a zenity/kdialog picker when
+one is installed. There is no native menu bar or settings panel; keyboard
+shortcuts match macOS and Windows, `DKC1_*` environment variables apply as
+documented, and preferences persist in `linux.ini` under
+`~/.local/share/Flat2VR/DKC1Recomp/`. Reconstruct and CRT presentation modes
+need the Metal or Windows OpenGL presenters and are unavailable here.
+
 ### macOS
 
 Install CMake, Ninja, and SDL2, then provide the same verified ROM the first
