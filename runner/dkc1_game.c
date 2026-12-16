@@ -2273,7 +2273,17 @@ void Dkc1DrawPpuFrame(void) {
         g_ppu->hScroll[layer] =
             (uint16_t)(g_ppu->hScroll[layer] + presentation_bias);
     }
+    /* The fast renderer implements only modes 1, 2, 3 and 7 and draws any
+     * other mode as Mode 7. The boot sequence switches its bottom lines to
+     * hi-res Mode 5 by HDMA for the small Rareware logo beside "Nintendo
+     * PRESENTS"; render those lines with the per-pixel compatibility
+     * renderer, which implements modes 4-6. */
+    const uint8_t line_mode = g_ppu->bgmode & 7;
+    const uint32_t render_flags = g_ppu->renderFlags;
+    if (line_mode >= 4 && line_mode <= 6)
+      g_ppu->renderFlags &= ~(uint32_t)kPpuRenderFlags_NewRenderer;
     ppu_runLine(g_ppu, line);
+    g_ppu->renderFlags = render_flags;
     if (extend_world && presentation_bias != 0) {
       for (int layer = 0; layer < 4; layer++)
         g_ppu->hScroll[layer] =
