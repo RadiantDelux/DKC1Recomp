@@ -63,7 +63,99 @@ static void Dkc1InterpreterInitialColumnCount(CpuState *cpu,
   interp_bridge_pre_opcode_redirect((pc24 + 3u) & 0xffffffu);
 }
 
+/* ---- Screen-fixed HUD sprites -------------------------------------------
+ * DKC1 draws its HUD (banana counter, lives counter) as ordinary sprites at
+ * fixed native positions, sharing OAM with the playfield at varying slots.
+ * Attribute every OAM shadow store to the routine that made it, so the
+ * widescreen presentation can keep exactly those sprites screen-fixed and
+ * anchored to the window edges instead of moving them with the world view.
+ * Presentation-only: no cartridge state is read back from this. */
+enum {
+  kHudOamShadowBase = 0x0200,
+  kHudOamShadowBytes = 0x0200,
+  kHudDrawGraphics = 0x004c, /* direct page: graphics word being drawn */
+  kHudActorFirst = 0x02,
+  kHudActorLast = 0x32,
+  kHudActorGraphics = 0x0c69,
+  kHudActorId = 0x0d45,
+  kHudLivesCounterActorId = 0x0069, /* NorSpr69_LivesCounterHUD */
+};
+static uint8_t s_hud_oam_built[16];
+static uint8_t s_hud_oam_latched[16];
+static uint8_t s_hud_oam_latched_shadow[kHudOamShadowBytes];
+
+static uint16_t Dkc1HudRead16(uint32_t off) {
+  off &= 0x1ffffu;
+  return (uint16_t)(g_ram[off] | (g_ram[(off + 1) & 0x1ffffu] << 8));
+}
+
+static bool Dkc1HudOamWriter(void) {
+  extern const char *g_last_recomp_func;
+  const char *fn = g_last_recomp_func;
+  if (!fn)
+    return false;
+  /* $80:A3BD draws the banana counter; $B8:8789 the lives digits. */
+  if (!strncmp(fn, "CODE_80A3BD", 11) || !strncmp(fn, "CODE_B88789", 11))
+    return true;
+  /* $BB:AAFE is the generic actor draw. It holds the drawn actor's
+   * graphics word ($0C69,x) in direct page $4C; the lives counter's DK head
+   * is drawn when that word belongs to the lives-counter actor. */
+  if (!strncmp(fn, "CODE_BBAAFE", 11)) {
+    const uint16_t graphics = Dkc1HudRead16(g_cpu.D + kHudDrawGraphics);
+    for (uint32_t actor = kHudActorFirst; actor <= kHudActorLast; actor += 2)
+      if (Dkc1HudRead16(kHudActorId + actor) == kHudLivesCounterActorId &&
+          Dkc1HudRead16(kHudActorGraphics + actor) == graphics)
+        return true;
+  }
+  return false;
+}
+
+static void Dkc1HudOamStore(uint32_t ram_off) {
+  const uint32_t slot = (ram_off - kHudOamShadowBase) >> 2;
+  if (slot >= 128)
+    return;
+  /* Last writer wins: a playfield store reclaims a former HUD slot. */
+  if (Dkc1HudOamWriter())
+    s_hud_oam_built[slot >> 3] |= (uint8_t)(1u << (slot & 7));
+  else
+    s_hud_oam_built[slot >> 3] &= (uint8_t)~(1u << (slot & 7));
+}
+
+static void Dkc1HudOamReset(void) {
+  memset(s_hud_oam_built, 0, sizeof s_hud_oam_built);
+  memset(s_hud_oam_latched, 0, sizeof s_hud_oam_latched);
+  memset(s_hud_oam_latched_shadow, 0, sizeof s_hud_oam_latched_shadow);
+}
+
+/* PPU OAM is the shadow DMA'd at the last NMI, i.e. the shadow latched at the
+ * end of the previous draw. Publish a slot as HUD only while its PPU entry
+ * still matches that latched shadow entry. */
+static void Dkc1HudOamPublish(void) {
+  uint8_t mask[16] = {0};
+  const uint8_t *oam = (const uint8_t *)g_ppu->oam;
+  for (int slot = 0; slot < 128; slot++) {
+    if (!(s_hud_oam_latched[slot >> 3] & (1u << (slot & 7))))
+      continue;
+    if (!memcmp(oam + slot * 4, s_hud_oam_latched_shadow + slot * 4, 4))
+      mask[slot >> 3] |= (uint8_t)(1u << (slot & 7));
+  }
+  PpuSetWsHudOamMask(g_ppu, mask);
+  /* Whole picture; native x < 128 anchors left, x >= 129 anchors right. */
+  PpuSetWsHudOamBand(g_ppu, kDkc1VideoHeight, 128, 129);
+  PpuSetWidescreenHudAlwaysVisible(g_ppu, true);
+}
+
+static void Dkc1HudOamLatch(void) {
+  memcpy(s_hud_oam_latched, s_hud_oam_built, sizeof s_hud_oam_latched);
+  memcpy(s_hud_oam_latched_shadow, g_ram + kHudOamShadowBase,
+         sizeof s_hud_oam_latched_shadow);
+}
+
 static void Dkc1Initialize(void) {
+  Dkc1HudOamReset();
+  cpu_set_wram_store_watch(kHudOamShadowBase,
+                           kHudOamShadowBase + kHudOamShadowBytes - 1,
+                           Dkc1HudOamStore);
 #ifdef DKC1_DIXIE_VARIANT
   /* The pinned Dixie image adds pose/layout/graphics data in banks $40-$41.
    * For example pose-table entry $BB:F8A8 points to $41:6000, file $416000.
@@ -201,6 +293,7 @@ static void Dkc1ResetWidescreenShadow(void);
 
 static void Dkc1OnStateLoaded(uint32_t version) {
   g_cpu.ram = g_ram;
+  Dkc1HudOamReset();
   g_apu_last_sync_master = g_cpu.master_cycles;
   g_snes->beamMasterLast = g_cpu.master_cycles;
   interp_bridge_set_master_deadline(0);
@@ -2259,6 +2352,7 @@ void Dkc1DrawPpuFrame(void) {
 
   Dkc1BabyKongPrepareFrame(g_ppu, g_ram, presentation_bias);
 
+  Dkc1HudOamPublish();
   dma_startDma(g_dma, g_snesrecomp_last_hdmaen, true);
   WsShadowDebugBeginFrame();
   for (int channel = 0; channel < 8; channel++) {
@@ -2328,6 +2422,7 @@ void Dkc1DrawPpuFrame(void) {
     Dkc1WsTraceEmit(&trace);
   }
   Dkc1ApplyProvenanceOverlay(wide_layer_mask);
+  Dkc1HudOamLatch();
 }
 
 uint32_t Dkc1ResumePc(void) {
