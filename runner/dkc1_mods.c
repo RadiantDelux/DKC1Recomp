@@ -122,6 +122,14 @@ typedef enum Hook {
   kHookLevelComplete,
   kHookAreaChange,
   kHookStateSave,
+  kHookEnemyDefeated,
+  kHookBossHit,
+  kHookCheckpoint,
+  kHookAnimalMount,
+  kHookAnimalDismount,
+  kHookAnimalToken,
+  kHookActorSpawn,
+  kHookActorDespawn,
   kHookCount
 } Hook;
 
@@ -131,6 +139,9 @@ static const char *const kHookNames[kHookCount] = {
   "HOOK_ON_DEATH",      "HOOK_ON_BANANA",     "HOOK_ON_KONG_LETTER",
   "HOOK_ON_KONG_SWAP",  "HOOK_ON_STATE_LOAD", "HOOK_ON_MODS_LOADED",
   "HOOK_ON_LEVEL_COMPLETE", "HOOK_ON_AREA_CHANGE", "HOOK_ON_STATE_SAVE",
+  "HOOK_ON_ENEMY_DEFEATED", "HOOK_ON_BOSS_HIT", "HOOK_ON_CHECKPOINT",
+  "HOOK_ON_ANIMAL_MOUNT", "HOOK_ON_ANIMAL_DISMOUNT", "HOOK_ON_ANIMAL_TOKEN",
+  "HOOK_ON_ACTOR_SPAWN", "HOOK_ON_ACTOR_DESPAWN",
 };
 
 typedef enum OptionKind { kOptCheckbox, kOptSlider, kOptButton } OptionKind;
@@ -200,7 +211,10 @@ static bool IncompatibleWithEnabled(const Mod *m, char *other, size_t size);
 typedef struct GameSnapshot {
   bool valid;
   uint16_t entrance, bananas, lives, letters, kong;
-  uint8_t end_state;  /* $1929: 01 goal reached, 03 Kong lost */
+  uint8_t end_state;  /* $1929: 01 goal (also briefly on mounting), 03 Kong lost */
+  uint8_t brightness; /* $051A low nibble, 15 = full */
+  uint16_t player_anim;
+  uint8_t tokens[4];  /* $0571..$0574: Winky, Expresso, Rambi, Enguarde */
   bool in_level;      /* $0032 == 0 and a level tile map ($00D5) loaded */
   bool visible;       /* full brightness, no forced blank */
 } GameSnapshot;
@@ -216,6 +230,7 @@ static struct {
   int reason;
   uint32_t frames;
   int in_frames, out_frames;
+  bool goal_pending;
 } s_session;
 
 static Dkc1ModsConfig s_config;
@@ -821,11 +836,19 @@ static int PushLevelInit(lua_State *L, const void *ctx) {
   return 2;
 }
 
+static int PlayerSlot(void);
+
 static GameSnapshot TakeSnapshot(void) {
   GameSnapshot s;
   s.valid = true;
   s.in_level = Read16(0x0032) == 0 && g_ram[0x00d5] != 0;
   s.end_state = g_ram[0x1929];
+  s.brightness = g_ram[0x051a] & 0x0f;
+  {
+    const int slot = PlayerSlot();
+    s.player_anim = slot >= 0 ? Read16(0x10d1 + (uint32_t)slot) : 0;
+  }
+  memcpy(s.tokens, &g_ram[0x0571], 4);
   s.visible = (g_ram[0x051a] & 0x8f) == 0x0f;
   s.entrance = Read16(0x003e);
   s.bananas = Read16(0x057b);
@@ -875,6 +898,7 @@ static void UpdateSession(const GameSnapshot *now, const GameSnapshot *was) {
       s_session.level = LevelOf(now->entrance);
       s_session.reason = kLevelExitQuit;
       s_session.frames = 0;
+      s_session.goal_pending = false;
       Fire(kHookLevelInit, PushLevelInit, NULL);
     }
     return;
@@ -887,13 +911,22 @@ static void UpdateSession(const GameSnapshot *now, const GameSnapshot *was) {
       s_session.area = now->entrance;
     }
     /* Loading also passes through $1929 values, but always with the screen
-     * dark; the goal and a lost Kong happen in plain view. */
-    if (was && now->end_state != was->end_state && now->visible &&
-        s_session.reason == kLevelExitQuit) {
-      if (now->end_state == 0x01 && s_session.frames > 30) {
+     * dark; the goal and a lost Kong happen in plain view. $1929 = 01 also
+     * shows for a moment when mounting an animal buddy, so the goal only
+     * counts once the screen starts fading out with it still set. */
+    if (was && s_session.reason == kLevelExitQuit) {
+      if (now->end_state == 0x01 && was->end_state != 0x01 && now->visible &&
+          s_session.frames > 30)
+        s_session.goal_pending = true;
+      if (now->end_state != 0x01) s_session.goal_pending = false;
+      const bool dead_anim = (now->player_anim == 0x10 || now->player_anim == 0x78) &&
+                             now->player_anim != was->player_anim;
+      if (s_session.goal_pending && now->brightness < 15) {
+        s_session.goal_pending = false;
         s_session.reason = kLevelExitComplete;
         FireInts(kHookLevelComplete, 1, s_session.level, 0);
-      } else if (now->end_state == 0x03) {
+      } else if (now->visible &&
+                 ((now->end_state == 0x03 && was->end_state != 0x03) || dead_anim)) {
         s_session.reason = kLevelExitDeath;
         FireInts(kHookDeath, 1, s_session.level, 0);
       }
@@ -901,6 +934,106 @@ static void UpdateSession(const GameSnapshot *now, const GameSnapshot *was) {
   }
   const int gap = s_session.reason == kLevelExitQuit ? kSessionGapFrames : 1;
   if (!now->in_level && s_session.out_frames >= gap) EndSession();
+}
+
+/* Actor events: compare the actor table ($0D45 ids, $10D1 animations)
+ * with the last frame. Animation and sprite ids come from the disassembly. */
+enum { kSlotCount = (kActorLast - kActorFirst) / kActorStep + 1 };
+static struct {
+  bool valid;
+  uint16_t id[kSlotCount], anim[kSlotCount];
+  int riding; /* sprite id of the ridden buddy, 0 when on foot */
+} s_actors;
+
+static bool IsDefeatAnimation(uint16_t anim) {
+  switch (anim) {
+    case 0x0ea: /* Kritter */      case 0x0ee: /* Klump */
+    case 0x0fd: /* Necky */        case 0x100: /* MiniNecky */
+    case 0x10a: /* Klaptrap */     case 0x18f: /* Klaptrap stomped */
+    case 0x114: /* Zinger */       case 0x121: /* Slippa */
+    case 0x13a: /* Army */         case 0x150: /* Krusha */
+    case 0x15c: /* Gnawty */       case 0x168: /* Manky Kong */
+    case 0x16c: /* Chomps */       case 0x16e: /* Squidge */
+    case 0x171: /* Bitesize */     case 0x174: /* Chomps Jr. */
+    case 0x19b: /* Queen B. */     case 0x1a3: /* Master Necky */
+    case 0x1b2: /* King K. Rool */
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bool IsBossHurtAnimation(uint16_t anim) {
+  return anim == 0x195 /* Very Gnawty */ || anim == 0x19a /* Queen B. */ ||
+         anim == 0x1a2 /* Master Necky */ || anim == 0x1a8 /* K. Rool */;
+}
+
+/* The buddy a Kong is riding: its actor shows the Kong-riding animation. */
+static int RiddenBuddy(void) {
+  for (int i = 0; i < kSlotCount; i++) {
+    const uint16_t id = s_actors.id[i], anim = s_actors.anim[i];
+    if (id < 0x09 || id > 0x0c) continue;
+    switch (anim) {
+      case 0x01b: case 0x01c: case 0x01d: case 0x05b: /* DK riding */
+      case 0x083: case 0x084: case 0x085: case 0x0c3: /* Diddy riding */
+        return id;
+      default:
+        break;
+    }
+  }
+  return 0;
+}
+
+static const uint8_t kTokenBuddy[4] = {0x0b, 0x0a, 0x09, 0x0c};
+
+static void ActorEvents(const GameSnapshot *now, const GameSnapshot *was) {
+  if (!now->in_level || !s_session.active) {
+    s_actors.valid = false;
+    s_actors.riding = 0;
+    return;
+  }
+  uint16_t id[kSlotCount], anim[kSlotCount];
+  for (int i = 0; i < kSlotCount; i++) {
+    const uint32_t slot = (uint32_t)(kActorFirst + i * kActorStep);
+    id[i] = Read16(0x0d45 + slot);
+    anim[i] = Read16(0x10d1 + slot);
+  }
+  if (s_actors.valid) {
+    for (int i = 0; i < kSlotCount; i++) {
+      const int slot = kActorFirst + i * kActorStep;
+      const uint16_t old_id = s_actors.id[i];
+      if (id[i] != old_id) {
+        if (old_id) FireInts(kHookActorDespawn, 2, slot, old_id);
+        if (id[i]) FireInts(kHookActorSpawn, 2, slot, id[i]);
+        /* A broken checkpoint barrel turns into the star spawner. */
+        if (old_id == 0x4a && id[i] == 0x65)
+          FireInts(kHookCheckpoint, 1, Read16(0x0b19 + (uint32_t)slot), 0);
+        continue;
+      }
+      if (anim[i] == s_actors.anim[i] || !id[i]) continue;
+      if (IsDefeatAnimation(anim[i])) {
+        const int v[4] = {3, id[i], Read16(0x0b19 + (uint32_t)slot),
+                          Read16(0x0bc1 + (uint32_t)slot)};
+        Fire(kHookEnemyDefeated, PushInts, v);
+      } else if (IsBossHurtAnimation(anim[i])) {
+        FireInts(kHookBossHit, 1, id[i], 0);
+      }
+    }
+  }
+  memcpy(s_actors.id, id, sizeof id);
+  memcpy(s_actors.anim, anim, sizeof anim);
+  const bool first = !s_actors.valid;
+  s_actors.valid = true;
+  const int riding = RiddenBuddy();
+  if (!first && riding != s_actors.riding) {
+    if (s_actors.riding) FireInts(kHookAnimalDismount, 1, s_actors.riding, 0);
+    if (riding) FireInts(kHookAnimalMount, 1, riding, 0);
+  }
+  s_actors.riding = riding;
+  if (was)
+    for (int b = 0; b < 4; b++)
+      if (now->tokens[b] > was->tokens[b])
+        FireInts(kHookAnimalToken, 2, kTokenBuddy[b], now->tokens[b]);
 }
 
 static void WatchMods(void);
@@ -916,6 +1049,7 @@ void Dkc1ModsAfterFrame(void) {
    * (infinite lives) cannot hide the change from the events. */
   const GameSnapshot now = TakeSnapshot();
   UpdateSession(&now, s_prev.valid ? &s_prev : NULL);
+  ActorEvents(&now, s_prev.valid ? &s_prev : NULL);
   if (s_prev.valid) {
     const GameSnapshot was = s_prev;
     if (now.lives != was.lives)
@@ -1449,8 +1583,17 @@ static bool ValidSlot(lua_Integer slot) {
   return slot >= kActorFirst && slot <= kActorLast && !(slot & 1);
 }
 
+static const char *const kSpriteNames[0x79] = {
+#include "dkc1_mod_sprites.inc"
+};
+
+static const char *SpriteName(unsigned id) {
+  return id < sizeof kSpriteNames / sizeof *kSpriteNames && kSpriteNames[id]
+             ? kSpriteNames[id] : NULL;
+}
+
 static void PushActor(lua_State *L, int slot) {
-  lua_createtable(L, 0, 10);
+  lua_createtable(L, 0, 11);
   lua_pushinteger(L, slot);
   lua_setfield(L, -2, "slot");
   for (size_t i = 0; i < sizeof kActorView / sizeof *kActorView; i++) {
@@ -1458,6 +1601,35 @@ static void PushActor(lua_State *L, int slot) {
     lua_pushinteger(L, kActorView[i].is_signed ? (int16_t)v : v);
     lua_setfield(L, -2, kActorView[i].field);
   }
+  const char *name = SpriteName(Read16(0x0d45 + (uint32_t)slot));
+  if (name) {
+    lua_pushstring(L, name);
+    lua_setfield(L, -2, "name");
+  }
+}
+
+static int L_SpriteName(lua_State *L) {
+  const lua_Integer id = luaL_checkinteger(L, 1);
+  const char *name = id >= 0 ? SpriteName((unsigned)id) : NULL;
+  if (name) lua_pushstring(L, name);
+  else lua_pushnil(L);
+  return 1;
+}
+
+static int L_Riding(lua_State *L) {
+  if (s_actors.valid && s_actors.riding) lua_pushinteger(L, s_actors.riding);
+  else lua_pushnil(L);
+  return 1;
+}
+
+static int L_AnimalTokens(lua_State *L) {
+  static const char *const names[4] = {"winky", "expresso", "rambi", "enguarde"};
+  lua_createtable(L, 0, 4);
+  for (int b = 0; b < 4; b++) {
+    lua_pushinteger(L, g_ram[0x0571 + b]);
+    lua_setfield(L, -2, names[b]);
+  }
+  return 1;
 }
 
 static int L_Actor(lua_State *L) {
@@ -1821,6 +1993,8 @@ static void RegisterApi(lua_State *L) {
     {"area", L_Area},         {"level_frames", L_LevelFrames},
     {"entrance_info", L_EntranceInfo}, {"level_name", L_LevelName},
     {"levels", L_Levels},     {"level_start", L_LevelStart},
+    {"sprite_name", L_SpriteName}, {"riding", L_Riding},
+    {"animal_tokens", L_AnimalTokens},
     {"in_level", L_InLevel},  {"game_mode", L_GameMode},
     {"actor", L_Actor},       {"actors", L_Actors},
     {"player", L_Player},     {"set_actor", L_SetActor},
@@ -1857,6 +2031,8 @@ static void RegisterApi(lua_State *L) {
   }
   static const struct { const char *name; int value; } kKongs[] = {
     {"KONG_DONKEY", 1}, {"KONG_DIDDY", 2},
+    {"ANIMAL_RAMBI", 0x09}, {"ANIMAL_EXPRESSO", 0x0a}, {"ANIMAL_WINKY", 0x0b},
+    {"ANIMAL_ENGUARDE", 0x0c}, {"ANIMAL_SQUAWKS", 0x0d},
     {"LEVEL_EXIT_COMPLETE", kLevelExitComplete},
     {"LEVEL_EXIT_DEATH", kLevelExitDeath},
     {"LEVEL_EXIT_QUIT", kLevelExitQuit}};

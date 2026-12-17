@@ -96,11 +96,19 @@ Los mods se ejecutan en orden alfabético de id.
 | `HOOK_UPDATE` | — | Después de cada frame del juego (60 por segundo) |
 | `HOOK_ON_HUD_RENDER` | — | Al dibujar la imagen: el único sitio donde funciona `hud.*` |
 | `HOOK_ON_LEVEL_INIT` | `nivel, inicio` | Al empezar a jugar un nivel (también al reaparecer tras morir). `inicio` es `"main"` desde el principio o `"checkpoint"` desde el barril de punto de control |
-| `HOOK_ON_LEVEL_COMPLETE` | `nivel` | Al llegar a la meta del nivel |
+| `HOOK_ON_LEVEL_COMPLETE` | `nivel` | Al terminar el nivel (cuando la pantalla empieza a fundirse tras la salida) |
 | `HOOK_ON_DEATH` | `nivel` | Al perder al último Kong en el nivel (antes de restar la vida) |
 | `HOOK_ON_LEVEL_EXIT` | `nivel, motivo` | Al salir del nivel; `motivo` es `LEVEL_EXIT_COMPLETE`, `LEVEL_EXIT_DEATH` o `LEVEL_EXIT_QUIT` (salir sin terminar, cargar un estado…) |
 | `HOOK_ON_AREA_CHANGE` | `nueva, anterior` | Se entra en otra zona del mismo nivel (por ejemplo, una sala de bonus) |
 | `HOOK_ON_LIVES_CHANGED` | `nuevas, anteriores` | Cambia el contador de vidas |
+| `HOOK_ON_ENEMY_DEFEATED` | `sprite, x, y` | Un enemigo pasa a su animación de derrota (pisado, rodado, atropellado…) |
+| `HOOK_ON_BOSS_HIT` | `sprite` | Un jefe recibe un golpe |
+| `HOOK_ON_CHECKPOINT` | `x` | Se rompe el barril de punto de control |
+| `HOOK_ON_ANIMAL_MOUNT` | `animal` | El Kong se monta en un animal (`ANIMAL_RAMBI`…) |
+| `HOOK_ON_ANIMAL_DISMOUNT` | `animal` | El Kong deja el animal (al recibir un golpe o salir del nivel) |
+| `HOOK_ON_ANIMAL_TOKEN` | `animal, cantidad` | Se recoge una ficha de animal |
+| `HOOK_ON_ACTOR_SPAWN` | `slot, sprite` | Aparece un actor en un hueco de la tabla |
+| `HOOK_ON_ACTOR_DESPAWN` | `slot, sprite` | Desaparece un actor |
 | `HOOK_ON_BANANA` | `total, diferencia` | Cambia el contador de plátanos |
 | `HOOK_ON_KONG_LETTER` | `máscara, nuevas` | Cambian las letras K-O-N-G (bits 0..3) |
 | `HOOK_ON_KONG_SWAP` | `nuevo, anterior` | Cambia el Kong que lleva el jugador |
@@ -118,6 +126,19 @@ cargarlo, la sesión de nivel continúa donde estaba (sin un nuevo
 `HOOK_ON_LEVEL_INIT`) y cada mod recibe sus datos: el cronómetro de nivel
 sigue contando desde el tiempo guardado.
 
+**Cómo se detectan los eventos de actores.** Cada frame se compara la
+tabla de actores (ids en `$0D45`, animaciones en `$10D1`) con la anterior.
+Un enemigo derrotado es un actor que cambia a la animación `*_Dead` de su
+especie; el punto de control, el barril `CheckpointBarrel` que se convierte
+en `CheckpointStarSpawner`; montar, un animal con la animación de llevar a
+un Kong; las fichas, los contadores `$0571`–`$0574`. Los nombres de sprites
+y animaciones vienen del desensamblado (`tools/data/dkc1_sprites.txt`).
+
+Comprobado en Jungle Hijinxs: Gnawty y Kritter derrotados, montar y caer
+de Rambi, ficha de Expresso, punto de control, meta y muerte. El resto de
+enemigos y los jefes usan las mismas reglas con sus animaciones, pero no
+se han probado uno a uno.
+
 **Cómo se reconoce un nivel.** El mapa del mundo también tiene `$0032 = 0`,
 así que eso solo no basta: un nivel es `$0032 = 0` con un mapa de tiles de
 nivel cargado (`$00D5 ≠ 0`). Desde que empieza hasta que sale, el nivel es
@@ -125,7 +146,10 @@ una *sesión*. Las salas de bonus quedan dentro de la misma sesión, que
 conserva el id de entrada del principio. La meta y la muerte se leen de
 `$1929` (01 = meta, 03 = Kong perdido) solo con la pantalla a brillo
 completo, porque al cargar un nivel ese valor también cambia con la
-pantalla en negro.
+pantalla en negro. `$1929` también vale 01 un momento al montar un animal,
+así que la meta solo cuenta cuando la pantalla empieza a fundirse con ese
+valor puesto. La muerte también se reconoce por la animación de Kong
+derrotado.
 
 ## API
 
@@ -143,6 +167,9 @@ pantalla en negro.
 | `dkc.area()` | Entrada actual (`$003E`); cambia en las salas de bonus |
 | `dkc.level_frames()` | Frames jugados en el nivel actual |
 | `dkc.game_mode()` | Valor crudo de `$0032` (0 = jugando) |
+| `dkc.sprite_name(id)` | Nombre de un tipo de actor (`"Gnawty"`, `"Rambi"`…); las tablas de `dkc.actor` traen también `name` |
+| `dkc.riding()` | El animal que se está montando (`ANIMAL_RAMBI`…), o `nil` |
+| `dkc.animal_tokens()` | `{rambi, expresso, winky, enguarde}` con las fichas de cada uno |
 | `dkc.bananas()` / `dkc.set_bananas(n)` | Plátanos (0..999) |
 | `dkc.lives()` / `dkc.set_lives(n)` | Vidas (0..99) |
 | `dkc.kong()` | `KONG_DONKEY` (1) o `KONG_DIDDY` (2) |
@@ -269,6 +296,7 @@ cargar el mod, la función recibe una vez el valor guardado.
 | `shared_set(clave, valor)`, `shared_get(clave)` | Valores (número, cadena, booleano) compartidos entre todos los mods; `nil` borra |
 | `mod_enabled(id)` | `true` si ese mod está activo |
 | `LEVEL_EXIT_COMPLETE`, `LEVEL_EXIT_DEATH`, `LEVEL_EXIT_QUIT` | Motivos de `HOOK_ON_LEVEL_EXIT` |
+| `ANIMAL_RAMBI`, `ANIMAL_EXPRESSO`, `ANIMAL_WINKY`, `ANIMAL_ENGUARDE`, `ANIMAL_SQUAWKS` | Ids de sprite de los animales |
 | `MOD_ID`, `MOD_NAME`, `DKC_MOD_API_VERSION` | Datos del mod y versión de la API |
 
 ## Ejemplos incluidos (`mods/`)
@@ -277,6 +305,7 @@ cargar el mod, la función recibe una vez el valor guardado.
 |---|---|
 | `hud-info` | HUD con opciones (casilla y deslizadores) |
 | `level-timer` | Meta y muerte, guardado de récords, imagen PNG y botón de menú |
+| `stats` | Eventos de enemigos, animales y fichas; contador en pantalla y `/stats` |
 | `commands` | Comandos de consola (`/vidas`, `/bananas`, `/letras`, `/info`) |
 | `infinite-lives.lua` | Mod de un solo archivo que escribe en la memoria |
 | `moon-jump.lua` | Leer el mando y mover al jugador (`set_actor`) |
@@ -332,7 +361,8 @@ DKC1_MODS=hud-info,level-timer DKC1_MODS_DIR=mods ./build/linux/dkc1_snesrecomp_
 - `tools/gen_mod_font.py` regenera la fuente a partir de X11 misc-fixed
   6×10, que es de dominio público.
 - `tools/gen_mod_levels.py` regenera `runner/dkc1_mod_levels.inc` (nombres
-  de niveles y entradas). `--check` avisa si el archivo está desfasado.
+  de niveles y entradas) y `runner/dkc1_mod_sprites.inc` (nombres de
+  sprites). `--check` avisa si el archivo está desfasado.
 - La carga de PNG usa `third_party/stb/stb_image.h` y la de OGG
   `third_party/stb/stb_vorbis.c` (compilado aparte en
   `runner/dkc1_mods_vorbis.c`), ambos con licencia MIT o de dominio público.
