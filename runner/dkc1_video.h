@@ -78,6 +78,12 @@ int Dkc1VideoPresentationBias(void);
  * the macOS host also offers it in View > Level Edge and remembers it. */
 void Dkc1VideoSetEdgePolicy(Dkc1EdgePolicy policy);
 Dkc1EdgePolicy Dkc1VideoGetEdgePolicy(void);
+/* How fixed 256-pixel screens (map, title, shops, level-entry fades) fill
+ * the widescreen side bars: black, or a heavily blurred, darkened extension
+ * of the picture's own edges. Presentation only. */
+enum { kDkc1PillarboxBlack = 0, kDkc1PillarboxBlur = 1 };
+void Dkc1VideoSetPillarboxFill(int fill);
+int Dkc1VideoPillarboxFill(void);
 /* Resolve the active policy for one frame from the logical camera and its
  * published bounds, at the active extension. Reads nothing itself. */
 void Dkc1VideoEdgePresentation(uint32_t camera_x, uint32_t lower,

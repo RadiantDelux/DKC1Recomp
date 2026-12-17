@@ -4,6 +4,7 @@
 #include "dkc1_invariant_monitor.h"
 #include "dkc1_game.h"
 #include "dkc1_video.h"
+#include "dkc1_mods.h"
 #include "input_playback.h"
 #include "wram_dump.h"
 #include "dkc1_script.h"
@@ -170,12 +171,68 @@ int main(int argc, char **argv) {
         Dkc1EdgePolicyFromName(edge_text, &edge_policy))
       Dkc1VideoSetEdgePolicy(edge_policy);
   }
+  {
+    const char *fill = getenv("DKC1_PILLARBOX");
+    if (fill && strcmp(fill, "blur") == 0)
+      Dkc1VideoSetPillarboxFill(kDkc1PillarboxBlur);
+  }
   Dkc1VideoSetRom(rom, rom_size);
   RtlRegisterGame(Dkc1GameInfo());
   if (!SnesInit(rom, (int)rom_size)) {
     fprintf(stderr, "snesrecomp rejected the verified ROM\n");
     free(rom);
     return 4;
+  }
+  {
+    /* Lua mods are opt-in for headless runs: DKC1_MODS lists the mod ids to
+     * enable (comma separated) from DKC1_MODS_DIR (default ./mods). */
+    const char *mods = getenv("DKC1_MODS");
+    if (mods && *mods) {
+      const char *dir = getenv("DKC1_MODS_DIR");
+      Dkc1ModsConfig config = {0};
+      config.mod_dirs[0] = dir && *dir ? dir : "mods";
+      config.mod_dir_count = 1;
+      config.enable_override = mods;
+      /* DKC1_USER_DIR keeps mod storage on disk (default: memory only). */
+      const char *user = getenv("DKC1_USER_DIR");
+      config.user_dir = user && *user ? user : NULL;
+      config.rom = rom;
+      config.rom_size = rom_size;
+      config.watch_files = getenv("DKC1_MODS_WATCH") != NULL;
+      Dkc1ModsInit(&config);
+      /* Test hook: DKC1_MODS_MENU opens the mods menu and replays its keys
+       * (u/d/l/r = arrows, a = accept, b = back) so captures can show it. */
+      const char *menu = getenv("DKC1_MODS_MENU");
+      if (menu && *menu) {
+        Dkc1ModMenuOpen();
+        for (const char *k = menu; *k; k++) {
+          const int action = *k == 'u' ? kDkc1ModMenuUp
+                           : *k == 'd' ? kDkc1ModMenuDown
+                           : *k == 'l' ? kDkc1ModMenuLeft
+                           : *k == 'r' ? kDkc1ModMenuRight
+                           : *k == 'a' ? kDkc1ModMenuAccept
+                           : *k == 'b' ? kDkc1ModMenuBack : -1;
+          if (action >= 0) Dkc1ModMenuInput(action);
+        }
+      }
+      /* Test hook: DKC1_MODS_CONSOLE runs ';'-separated console commands
+       * and leaves the console open so captures show their output. */
+      const char *console = getenv("DKC1_MODS_CONSOLE");
+      if (console && *console) {
+        Dkc1ModConsoleOpen();
+        char line[128];
+        for (const char *p = console; *p;) {
+          size_t n = strcspn(p, ";");
+          if (n >= sizeof line) n = sizeof line - 1;
+          memcpy(line, p, n);
+          line[n] = 0;
+          Dkc1ModConsoleText(line);
+          Dkc1ModConsoleKey(kDkc1ConsoleEnter);
+          p += strcspn(p, ";");
+          if (*p == ';') p++;
+        }
+      }
+    }
   }
 
   const char *sram_input = getenv("DKC1_SRAM_INPUT");
@@ -420,6 +477,11 @@ int main(int argc, char **argv) {
         free(rom);
         return 22;
       }
+      if (script_ops.state_load) {
+        char mods[1024];
+        snprintf(mods, sizeof mods, "%s.mods", script_ops.state_load);
+        Dkc1ModsLoadState(mods);
+      }
       if (script_ops.checkpoint &&
           !Dkc1DebugCheckpoint(script_ops.checkpoint, (int)frame)) {
         fprintf(stderr, "script: unable to record checkpoint %s\n",
@@ -443,6 +505,11 @@ int main(int argc, char **argv) {
         free(rom);
         return 22;
       }
+      if (script_ops.state_save) {
+        char mods[1024];
+        snprintf(mods, sizeof mods, "%s.mods", script_ops.state_save);
+        if (!Dkc1ModsSaveState(mods)) remove(mods);
+      }
       if (!script_ops.run_frame) {
         if (Dkc1ScriptFinished()) break;
         frame--;  /* a state-load boundary does not consume a route frame */
@@ -452,8 +519,10 @@ int main(int argc, char **argv) {
       _in = Dkc1InputPlaybackFrame(&input_playback, (size_t)frame);
       script_ops.run_frame = true;
     }
+    Dkc1ModsBeforeFrame(&_in);
     Dkc1DebugRecordInput(_in);
     RtlRunFrame(_in);
+    Dkc1ModsAfterFrame();
     if (g_fail) {
       fprintf(stderr,
               "snesrecomp reported an off-rails runtime failure at host "
@@ -485,6 +554,7 @@ int main(int argc, char **argv) {
     Dkc1DrawPpuFrame();
     Dkc1BlankScanFrame(frame + 1, pixels, Dkc1VideoWidth(),
                        kDkc1VideoHeight, Dkc1VideoTerrainReady());
+    Dkc1ModsDrawOverlay();
     Dkc1InvariantMonitorFrame(frame + 1);
     if (g_ppu->rangeOver) obj_range_over_frames++;
     if (g_ppu->timeOver) obj_time_over_frames++;
@@ -579,6 +649,7 @@ int main(int argc, char **argv) {
         (size_t)audio_frames_this_frame * 2u;
     memset(audio, 0, audio_samples_this_frame * sizeof audio[0]);
     RtlRenderAudio(audio, audio_frames_this_frame, 2);
+    Dkc1ModsMixAudio(audio, audio_frames_this_frame, 2, 32040);
     audio_rendered_frames += (unsigned)audio_frames_this_frame;
     int audio_active = 0;
     for (size_t i = 0; i < audio_samples_this_frame; i++) {

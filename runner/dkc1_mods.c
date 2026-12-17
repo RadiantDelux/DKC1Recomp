@@ -1,0 +1,3072 @@
+/* Lua mod system. See dkc1_mods.h for the host contract and
+ * docs/LUA_MODS.md for the Lua API. */
+#ifdef DKC1_HAVE_LUA
+
+#include "dkc1_mods.h"
+
+#include "dkc1_mod_font.h"
+#include "dkc1_video.h"
+
+#include "common_rtl.h"
+#include "snes/ppu.h"
+
+#include <lauxlib.h>
+#include <lua.h>
+#include <lualib.h>
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+/* Directory listing and mkdir for POSIX and Windows (MSVC has no dirent). */
+#ifdef _WIN32
+/* The CRT's _findfirst, so windows.h (and its DrawText/LoadImage macros)
+ * stays out of this file. */
+#include <direct.h>
+#include <io.h>
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+#define strdup _strdup
+typedef struct ModDir {
+  intptr_t handle;
+  struct _finddata_t data;
+  bool first;
+} ModDir;
+static ModDir *ModDirOpen(const char *path) {
+  char pattern[1400];
+  snprintf(pattern, sizeof pattern, "%s/*", path);
+  ModDir *d = calloc(1, sizeof *d);
+  d->handle = _findfirst(pattern, &d->data);
+  if (d->handle == -1) { free(d); return NULL; }
+  d->first = true;
+  return d;
+}
+static const char *ModDirNext(ModDir *d) {
+  if (!d->first && _findnext(d->handle, &d->data) != 0) return NULL;
+  d->first = false;
+  return d->data.name;
+}
+static void ModDirClose(ModDir *d) { _findclose(d->handle); free(d); }
+static int PlatformMkdir(const char *path) { return _mkdir(path); }
+#else
+#include <dirent.h>
+typedef DIR ModDir;
+static ModDir *ModDirOpen(const char *path) { return opendir(path); }
+static const char *ModDirNext(ModDir *d) {
+  struct dirent *ent = readdir(d);
+  return ent ? ent->d_name : NULL;
+}
+static void ModDirClose(ModDir *d) { closedir(d); }
+static int PlatformMkdir(const char *path) { return mkdir(path, 0755); }
+#endif
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_LINEAR
+#define STBI_NO_HDR
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-value"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#endif
+#include "stb_image.h"
+#define STB_VORBIS_HEADER_ONLY
+#include "stb_vorbis.c"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+#include "dkc1_mod_symbols.inc"
+
+/* ------------------------------------------------------------------------ */
+/* Limits and types                                                          */
+
+enum {
+  kMaxMods = 64,
+  kMaxHooks = 16,
+  kMaxOptions = 24,
+  kMaxImages = 64,
+  kMaxStorage = 256,
+  kMaxNotes = 4,
+  kNoteFrames = 240,
+  kActorFirst = 0x02,
+  kActorLast = 0x32,
+  kActorStep = 0x02,
+  kMaxFrameWidth = 2304,
+  kFrameHeight = 224,
+};
+
+static const size_t kModMemoryLimit = 64u << 20;
+/* Instruction budget per callback, counted in steps of kBudgetStep. */
+enum { kBudgetStep = 10000, kCallBudget = 2000, kLoadBudget = 20000 };
+
+typedef enum Hook {
+  kHookUpdate,
+  kHookBeforeUpdate,
+  kHookHudRender,
+  kHookLevelInit,
+  kHookLevelExit,
+  kHookLivesChanged,
+  kHookDeath,
+  kHookBanana,
+  kHookKongLetter,
+  kHookKongSwap,
+  kHookStateLoad,
+  kHookModsLoaded,
+  kHookLevelComplete,
+  kHookAreaChange,
+  kHookStateSave,
+  kHookCount
+} Hook;
+
+static const char *const kHookNames[kHookCount] = {
+  "HOOK_UPDATE",        "HOOK_BEFORE_UPDATE", "HOOK_ON_HUD_RENDER",
+  "HOOK_ON_LEVEL_INIT", "HOOK_ON_LEVEL_EXIT", "HOOK_ON_LIVES_CHANGED",
+  "HOOK_ON_DEATH",      "HOOK_ON_BANANA",     "HOOK_ON_KONG_LETTER",
+  "HOOK_ON_KONG_SWAP",  "HOOK_ON_STATE_LOAD", "HOOK_ON_MODS_LOADED",
+  "HOOK_ON_LEVEL_COMPLETE", "HOOK_ON_AREA_CHANGE", "HOOK_ON_STATE_SAVE",
+};
+
+typedef enum OptionKind { kOptCheckbox, kOptSlider, kOptButton } OptionKind;
+
+typedef struct Option {
+  OptionKind kind;
+  char name[64];
+  int value, min, max;
+  int ref;
+} Option;
+
+typedef struct Image {
+  int w, h;
+  uint32_t *px; /* 0xAARRGGBB */
+} Image;
+
+typedef struct StorageEntry {
+  char key[64];
+  char *value;
+} StorageEntry;
+
+typedef struct Mod {
+  char id[64];
+  char name[96];
+  char description[256];
+  char author[96];
+  char version[32];
+  char dir[1024];
+  char main[1100];
+  bool single_file;
+  bool enabled;
+  bool errored;
+  char error[200];
+  lua_State *L;
+  size_t memory;
+  int budget_ticks, budget_limit;
+  int hooks[kHookCount][kMaxHooks];
+  int hook_count[kHookCount];
+  Option options[kMaxOptions];
+  int option_count;
+  Image images[kMaxImages];
+  int image_count;
+  StorageEntry storage[kMaxStorage];
+  int storage_count;
+  bool storage_loaded;
+  char incompatible[128];
+  long long stamp;          /* newest file time in the mod, for auto reload */
+  int tick_ref;            /* run()/wait() scheduler from the prelude */
+  float game_volume;       /* requested game sound level, 0..1 */
+  struct ModSound *sounds[64];
+  int sound_count;
+  struct ModMusic *music[8];
+  int music_count;
+  struct {
+    char name[32];
+    char description[96];
+    int ref;
+  } commands[16];
+  int command_count;
+} Mod;
+
+static void AudioReleaseMod(Mod *m);
+static bool IsConsoleMod(const Mod *m);
+static void ConsoleLog(const char *fmt, ...);
+static bool IncompatibleWithEnabled(const Mod *m, char *other, size_t size);
+
+typedef struct GameSnapshot {
+  bool valid;
+  uint16_t entrance, bananas, lives, letters, kong;
+  uint8_t end_state;  /* $1929: 01 goal reached, 03 Kong lost */
+  bool in_level;      /* $0032 == 0 and a level tile map ($00D5) loaded */
+  bool visible;       /* full brightness, no forced blank */
+} GameSnapshot;
+
+/* A level "session" runs from the first in-level frame until the game has
+ * left the level: at once after the goal or a death, or after a longer gap
+ * otherwise so bonus-room loads stay inside the same level. */
+enum { kLevelExitComplete = 1, kLevelExitDeath = 2, kLevelExitQuit = 3 };
+enum { kSessionStartFrames = 2, kSessionGapFrames = 150 };
+static struct {
+  bool active;
+  uint16_t level, area, start;
+  int reason;
+  uint32_t frames;
+  int in_frames, out_frames;
+} s_session;
+
+static Dkc1ModsConfig s_config;
+static char s_dirs[4][1024];
+static char s_user_dir[1024];
+static char s_override[1024];
+static bool s_has_override;
+static Mod s_mods[kMaxMods];
+static int s_mod_count;
+static bool s_initialized;
+static GameSnapshot s_prev;
+static uint32_t s_input_now, s_input_prev;
+
+/* Drawing target, valid only while HUD hooks and the menu draw. */
+static struct {
+  uint8_t *px;
+  int w, h;
+  size_t pitch;
+  bool active;
+} s_canvas;
+static uint8_t s_clean[kMaxFrameWidth * kFrameHeight * 4];
+static int s_clean_w, s_clean_h;
+static bool s_clean_valid;
+
+static struct {
+  char text[160];
+  int frames;
+} s_notes[kMaxNotes];
+
+/* ------------------------------------------------------------------------ */
+/* Small helpers                                                             */
+
+static void CopyString(char *dst, size_t size, const char *src) {
+  if (!size) return;
+  snprintf(dst, size, "%s", src ? src : "");
+}
+
+static uint16_t Read16(uint32_t off) {
+  return (uint16_t)(g_ram[off & 0x1ffff] |
+                    (g_ram[(off + 1) & 0x1ffff] << 8));
+}
+
+static void Write16(uint32_t off, uint16_t v) {
+  g_ram[off & 0x1ffff] = (uint8_t)v;
+  g_ram[(off + 1) & 0x1ffff] = (uint8_t)(v >> 8);
+}
+
+static bool MakeDir(const char *path) {
+  return PlatformMkdir(path) == 0 || errno == EEXIST;
+}
+
+static bool FileExists(const char *path) {
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static bool DirExists(const char *path) {
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static Mod *ModOf(lua_State *L) { return *(Mod **)lua_getextraspace(L); }
+
+void Dkc1ModsNotify(const char *text) {
+  int slot = 0;
+  for (int i = 0; i < kMaxNotes; i++) {
+    if (s_notes[i].frames <= 0) { slot = i; break; }
+    if (s_notes[i].frames < s_notes[slot].frames) slot = i;
+  }
+  CopyString(s_notes[slot].text, sizeof s_notes[slot].text, text);
+  s_notes[slot].frames = kNoteFrames;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Enabled list and per-mod storage                                          */
+
+static bool IdInList(const char *list, const char *id) {
+  size_t n = strlen(id);
+  for (const char *p = list; *p;) {
+    while (*p == ',' || *p == ' ' || *p == '\n' || *p == '\r') p++;
+    const char *e = p;
+    while (*e && *e != ',' && *e != '\n' && *e != '\r') e++;
+    const char *t = e;
+    while (t > p && t[-1] == ' ') t--;
+    if ((size_t)(t - p) == n && strncmp(p, id, n) == 0) return true;
+    p = e;
+  }
+  return false;
+}
+
+static void SaveEnabledList(void) {
+  if (s_has_override || !s_user_dir[0]) return;
+  char path[1100];
+  snprintf(path, sizeof path, "%s/mods_enabled.txt", s_user_dir);
+  FILE *f = fopen(path, "w");
+  if (!f) return;
+  fputs("# Mods enabled from the in-game Mods menu, one id per line.\n", f);
+  for (int i = 0; i < s_mod_count; i++)
+    if (s_mods[i].enabled) fprintf(f, "%s\n", s_mods[i].id);
+  fclose(f);
+}
+
+static char *ReadWholeFile(const char *path, size_t *size_out) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (size < 0 || size > (16 << 20)) { fclose(f); return NULL; }
+  char *data = malloc((size_t)size + 1);
+  if (!data) { fclose(f); return NULL; }
+  size_t got = fread(data, 1, (size_t)size, f);
+  fclose(f);
+  data[got] = 0;
+  if (size_out) *size_out = got;
+  return data;
+}
+
+static void StoragePath(const Mod *m, char *out, size_t size) {
+  snprintf(out, size, "%s/mod_storage/%s.txt", s_user_dir, m->id);
+}
+
+static void StorageLoad(Mod *m) {
+  if (m->storage_loaded) return;
+  m->storage_loaded = true;
+  if (!s_user_dir[0]) return;
+  char path[1200];
+  StoragePath(m, path, sizeof path);
+  char *data = ReadWholeFile(path, NULL);
+  if (!data) return;
+  for (char *line = strtok(data, "\n"); line && m->storage_count < kMaxStorage;
+       line = strtok(NULL, "\n")) {
+    char *eq = strchr(line, '=');
+    if (!eq) continue;
+    *eq = 0;
+    StorageEntry *e = &m->storage[m->storage_count++];
+    CopyString(e->key, sizeof e->key, line);
+    /* Unescape \n and \\ . */
+    const char *src = eq + 1;
+    char *val = malloc(strlen(src) + 1), *d = val;
+    for (; *src; src++) {
+      if (*src == '\\' && src[1] == 'n') { *d++ = '\n'; src++; }
+      else if (*src == '\\' && src[1] == '\\') { *d++ = '\\'; src++; }
+      else if (*src != '\r') *d++ = *src;
+    }
+    *d = 0;
+    e->value = val;
+  }
+  free(data);
+}
+
+static void StorageFlush(Mod *m) {
+  if (!s_user_dir[0]) return;
+  char path[1200];
+  snprintf(path, sizeof path, "%s/mod_storage", s_user_dir);
+  MakeDir(path);
+  StoragePath(m, path, sizeof path);
+  FILE *f = fopen(path, "w");
+  if (!f) return;
+  for (int i = 0; i < m->storage_count; i++) {
+    fprintf(f, "%s=", m->storage[i].key);
+    for (const char *s = m->storage[i].value; *s; s++) {
+      if (*s == '\n') fputs("\\n", f);
+      else if (*s == '\\') fputs("\\\\", f);
+      else fputc(*s, f);
+    }
+    fputc('\n', f);
+  }
+  fclose(f);
+}
+
+static StorageEntry *StorageFind(Mod *m, const char *key) {
+  StorageLoad(m);
+  for (int i = 0; i < m->storage_count; i++)
+    if (strcmp(m->storage[i].key, key) == 0) return &m->storage[i];
+  return NULL;
+}
+
+static bool StorageSet(Mod *m, const char *key, const char *value) {
+  StorageEntry *e = StorageFind(m, key);
+  if (!e) {
+    if (m->storage_count >= kMaxStorage) return false;
+    e = &m->storage[m->storage_count++];
+    CopyString(e->key, sizeof e->key, key);
+    e->value = NULL;
+  }
+  free(e->value);
+  e->value = strdup(value);
+  StorageFlush(m);
+  return true;
+}
+
+static void StorageRemove(Mod *m, const char *key) {
+  StorageEntry *e = StorageFind(m, key);
+  if (!e) return;
+  free(e->value);
+  *e = m->storage[--m->storage_count];
+  StorageFlush(m);
+}
+
+static void StorageFree(Mod *m) {
+  for (int i = 0; i < m->storage_count; i++) free(m->storage[i].value);
+  m->storage_count = 0;
+  m->storage_loaded = false;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Mod lifecycle                                                             */
+
+static void ModUnload(Mod *m) {
+  if (m->L) lua_close(m->L);
+  m->L = NULL;
+  memset(m->hook_count, 0, sizeof m->hook_count);
+  m->option_count = 0;
+  for (int i = 0; i < m->image_count; i++) free(m->images[i].px);
+  m->image_count = 0;
+  AudioReleaseMod(m);
+  m->command_count = 0;
+  m->tick_ref = LUA_NOREF;
+  m->game_volume = 1.0f;
+  m->memory = 0;
+}
+
+/* Records the failure and drops the Lua state. Never call while a Lua call
+ * on that state is still running: callers only reach this after pcall. */
+static void ModFail(Mod *m, const char *message) {
+  fprintf(stderr, "[mod %s] error: %s\n", m->id, message ? message : "?");
+  const char *msg = message ? message : "error";
+  /* First line only for the menu and the notification. */
+  char line[200];
+  size_t n = strcspn(msg, "\n");
+  if (n >= sizeof line) n = sizeof line - 1;
+  memcpy(line, msg, n);
+  line[n] = 0;
+  CopyString(m->error, sizeof m->error, line);
+  m->errored = true;
+  ConsoleLog("Error en %s: %s", m->id, line);
+  if (IsConsoleMod(m)) {
+    ModUnload(m);
+    return;
+  }
+  char note[160];
+  snprintf(note, sizeof note, "Mod '%s' detenido: %.120s", m->name, line);
+  Dkc1ModsNotify(note);
+  ModUnload(m);
+}
+
+static int Traceback(lua_State *L) {
+  const char *msg = lua_tostring(L, 1);
+  if (!msg) msg = luaL_tolstring(L, 1, NULL);
+  luaL_traceback(L, L, msg, 1);
+  return 1;
+}
+
+static void BudgetHook(lua_State *L, lua_Debug *ar) {
+  (void)ar;
+  Mod *m = ModOf(L);
+  if (++m->budget_ticks > m->budget_limit)
+    luaL_error(L, "the script ran too long (endless loop?)");
+}
+
+/* Calls the function below `nargs` arguments on the stack. On failure the
+ * mod is stopped and its state closed. */
+static bool CallMod(Mod *m, int nargs, int nresults, int budget) {
+  lua_State *L = m->L;
+  const int base = lua_gettop(L) - nargs;
+  lua_pushcfunction(L, Traceback);
+  lua_insert(L, base);
+  m->budget_ticks = 0;
+  m->budget_limit = budget;
+  const int rc = lua_pcall(L, nargs, nresults, base);
+  if (rc != LUA_OK) {
+    char message[2048];
+    CopyString(message, sizeof message, lua_tostring(L, -1));
+    lua_settop(L, base - 1);
+    ModFail(m, message);
+    return false;
+  }
+  lua_remove(L, base);
+  return true;
+}
+
+static void *ModAlloc(void *ud, void *ptr, size_t osize, size_t nsize) {
+  Mod *m = ud;
+  if (!ptr) osize = 0;
+  if (nsize == 0) {
+    free(ptr);
+    m->memory -= osize;
+    return NULL;
+  }
+  if (m->memory - osize + nsize > kModMemoryLimit) return NULL;
+  void *p = realloc(ptr, nsize);
+  if (p) m->memory = m->memory - osize + nsize;
+  return p;
+}
+
+static void RegisterApi(lua_State *L);
+
+static bool ModCreateState(Mod *m);
+
+static bool ModLoad(Mod *m) {
+  if (!ModCreateState(m)) return false;
+  lua_State *L = m->L;
+  if (luaL_loadfilex(L, m->main, "t") != LUA_OK) {
+    char message[2048];
+    CopyString(message, sizeof message, lua_tostring(L, -1));
+    ModFail(m, message);
+    return false;
+  }
+  if (!CallMod(m, 0, 0, kLoadBudget)) return false;
+  fprintf(stderr, "[mods] loaded %s (%s)\n", m->id, m->main);
+  return true;
+}
+
+/* A fresh sandboxed state with the API and the run()/wait() scheduler. */
+static bool ModCreateState(Mod *m) {
+  ModUnload(m);
+  m->errored = false;
+  m->error[0] = 0;
+#if LUA_VERSION_NUM >= 505
+  lua_State *L = lua_newstate(ModAlloc, m, 0x444b4331u);
+#else
+  lua_State *L = lua_newstate(ModAlloc, m);
+#endif
+  if (!L) {
+    ModFail(m, "out of memory");
+    return false;
+  }
+  m->L = L;
+  *(Mod **)lua_getextraspace(L) = m;
+  lua_sethook(L, BudgetHook, LUA_MASKCOUNT, kBudgetStep);
+  RegisterApi(L);
+  static const char kPrelude[] =
+      "local resume, status, create, yield = coroutine.resume, "
+      "coroutine.status, coroutine.create, coroutine.yield\n"
+      "local tasks = {}\n"
+      "function wait(frames) return yield(frames or 1) end\n"
+      "local function step(t, ...)\n"
+      "  local ok, n = resume(t.co, ...)\n"
+      "  if not ok then error(n, 0) end\n"
+      "  if status(t.co) == 'dead' then return false end\n"
+      "  t.left = math.max(1, math.floor(tonumber(n) or 1))\n"
+      "  return true\n"
+      "end\n"
+      "function run(fn, ...)\n"
+      "  local t = {co = create(fn)}\n"
+      "  if step(t, ...) then tasks[#tasks + 1] = t end\n"
+      "  return t.co\n"
+      "end\n"
+      "return function()\n"
+      "  local i = 1\n"
+      "  while i <= #tasks do\n"
+      "    local t = tasks[i]\n"
+      "    t.left = t.left - 1\n"
+      "    if t.left <= 0 and not step(t) then table.remove(tasks, i)\n"
+      "    else i = i + 1 end\n"
+      "  end\n"
+      "end\n";
+  if (luaL_loadbufferx(L, kPrelude, sizeof kPrelude - 1, "=prelude", "t") !=
+          LUA_OK ||
+      !CallMod(m, 0, 1, kLoadBudget))
+    return false;
+  m->tick_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  return true;
+}
+
+/* Reads `-- key: value` header lines (sm64coopdx style) from main.lua. */
+static void ReadHeader(Mod *m) {
+  CopyString(m->name, sizeof m->name, m->id);
+  FILE *f = fopen(m->main, "r");
+  if (!f) return;
+  char line[512];
+  for (int n = 0; n < 40 && fgets(line, sizeof line, f); n++) {
+    char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "--", 2) != 0) {
+      if (*p == '\n' || *p == '\r' || !*p) continue;
+      break;
+    }
+    p += 2;
+    while (*p == ' ') p++;
+    char *colon = strchr(p, ':');
+    if (!colon) continue;
+    *colon = 0;
+    char *value = colon + 1;
+    while (*value == ' ') value++;
+    value[strcspn(value, "\r\n")] = 0;
+    for (char *k = p; *k; k++) *k = (char)tolower((unsigned char)*k);
+    /* sm64coopdx colour codes like \#ff0000\ are dropped. */
+    char clean[512], *d = clean;
+    for (const char *s = value; *s && d < clean + sizeof clean - 1; s++) {
+      if (s[0] == '\\' && s[1] == '#') {
+        const char *end = strchr(s + 2, '\\');
+        if (end) { s = end; continue; }
+      }
+      *d++ = *s;
+    }
+    *d = 0;
+    if (strcmp(p, "name") == 0) CopyString(m->name, sizeof m->name, clean);
+    else if (strcmp(p, "description") == 0)
+      CopyString(m->description, sizeof m->description, clean);
+    else if (strcmp(p, "author") == 0)
+      CopyString(m->author, sizeof m->author, clean);
+    else if (strcmp(p, "incompatible") == 0)
+      CopyString(m->incompatible, sizeof m->incompatible, clean);
+    else if (strcmp(p, "version") == 0)
+      CopyString(m->version, sizeof m->version, clean);
+  }
+  fclose(f);
+}
+
+static Mod *FindMod(const char *id) {
+  for (int i = 0; i < s_mod_count; i++)
+    if (strcmp(s_mods[i].id, id) == 0) return &s_mods[i];
+  return NULL;
+}
+
+static int CompareMods(const void *a, const void *b) {
+  return strcmp(((const Mod *)a)->id, ((const Mod *)b)->id);
+}
+
+static void ScanDir(const char *root) {
+  ModDir *dir = ModDirOpen(root);
+  if (!dir) return;
+  const char *entry;
+  while ((entry = ModDirNext(dir)) && s_mod_count < kMaxMods) {
+    if (entry[0] == '.' || entry[0] == '_') continue;
+    char path[1024], main[1100];
+    snprintf(path, sizeof path, "%s/%s", root, entry);
+    char id[64];
+    bool single = false;
+    if (DirExists(path)) {
+      snprintf(main, sizeof main, "%s/main.lua", path);
+      if (!FileExists(main)) continue;
+      CopyString(id, sizeof id, entry);
+    } else {
+      size_t n = strlen(entry);
+      if (n < 5 || strcmp(entry + n - 4, ".lua") != 0) continue;
+      CopyString(main, sizeof main, path);
+      CopyString(path, sizeof path, root);
+      snprintf(id, sizeof id, "%.*s", (int)(n - 4), entry);
+      single = true;
+    }
+    if (FindMod(id)) continue; /* an earlier folder already has this id */
+    Mod *m = &s_mods[s_mod_count++];
+    memset(m, 0, sizeof *m);
+    CopyString(m->id, sizeof m->id, id);
+    CopyString(m->dir, sizeof m->dir, path);
+    CopyString(m->main, sizeof m->main, main);
+    m->single_file = single;
+    ReadHeader(m);
+  }
+  ModDirClose(dir);
+}
+
+static void FireSimple(Hook hook);
+
+static void LoadAll(void) {
+  char *saved = NULL;
+  if (!s_has_override && s_user_dir[0]) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/mods_enabled.txt", s_user_dir);
+    saved = ReadWholeFile(path, NULL);
+  }
+  s_mod_count = 0;
+  for (int i = 0; i < s_config.mod_dir_count; i++) ScanDir(s_dirs[i]);
+  qsort(s_mods, (size_t)s_mod_count, sizeof *s_mods, CompareMods);
+  for (int i = 0; i < s_mod_count; i++) {
+    Mod *m = &s_mods[i];
+    m->enabled = s_has_override ? IdInList(s_override, m->id)
+                                : (saved && IdInList(saved, m->id));
+    char other[96];
+    if (m->enabled && IncompatibleWithEnabled(m, other, sizeof other)) {
+      m->enabled = false;
+      fprintf(stderr, "[mods] %s skipped: incompatible with %s\n", m->id, other);
+      continue;
+    }
+    if (m->enabled) ModLoad(m);
+  }
+  free(saved);
+  s_prev.valid = false;
+  FireSimple(kHookModsLoaded);
+}
+
+static void UnloadAll(void) {
+  for (int i = 0; i < s_mod_count; i++) {
+    ModUnload(&s_mods[i]);
+    StorageFree(&s_mods[i]);
+  }
+  s_mod_count = 0;
+}
+
+void Dkc1ModsInit(const Dkc1ModsConfig *config) {
+  if (s_initialized) Dkc1ModsShutdown();
+  memset(&s_config, 0, sizeof s_config);
+  if (config) s_config = *config;
+  if (s_config.mod_dir_count > 4) s_config.mod_dir_count = 4;
+  for (int i = 0; i < s_config.mod_dir_count; i++) {
+    CopyString(s_dirs[i], sizeof s_dirs[i], s_config.mod_dirs[i]);
+    s_config.mod_dirs[i] = s_dirs[i];
+  }
+  CopyString(s_user_dir, sizeof s_user_dir, s_config.user_dir);
+  s_has_override = s_config.enable_override != NULL;
+  CopyString(s_override, sizeof s_override, s_config.enable_override);
+  if (s_user_dir[0] && s_config.mod_dir_count > 0) MakeDir(s_dirs[0]);
+  s_initialized = true;
+  LoadAll();
+  int enabled = Dkc1ModsEnabledCount();
+  fprintf(stderr, "[mods] %d found, %d enabled\n", s_mod_count, enabled);
+}
+
+static void ConsoleShutdown(void);
+
+void Dkc1ModsShutdown(void) {
+  ConsoleShutdown();
+  UnloadAll();
+  s_initialized = false;
+}
+
+void Dkc1ModsReload(void) {
+  if (!s_initialized) return;
+  UnloadAll();
+  LoadAll();
+  char note[96];
+  snprintf(note, sizeof note, "Mods recargados (%d activos)",
+           Dkc1ModsEnabledCount());
+  Dkc1ModsNotify(note);
+}
+
+int Dkc1ModsEnabledCount(void) {
+  int n = 0;
+  for (int i = 0; i < s_mod_count; i++)
+    if (s_mods[i].enabled && s_mods[i].L) n++;
+  return n;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Hook dispatch                                                             */
+
+typedef int (*PushArgs)(lua_State *L, const void *ctx);
+
+static void Fire(Hook hook, PushArgs push, const void *ctx) {
+  for (int i = 0; i < s_mod_count; i++) {
+    Mod *m = &s_mods[i];
+    for (int h = 0; m->L && h < m->hook_count[hook]; h++) {
+      lua_rawgeti(m->L, LUA_REGISTRYINDEX, m->hooks[hook][h]);
+      const int n = push ? push(m->L, ctx) : 0;
+      if (!CallMod(m, n, 0, kCallBudget)) break;
+    }
+  }
+}
+
+static void FireSimple(Hook hook) { Fire(hook, NULL, NULL); }
+
+static int PushInts(lua_State *L, const void *ctx) {
+  const int *v = ctx;
+  for (int i = 1; i <= v[0]; i++) lua_pushinteger(L, v[i]);
+  return v[0];
+}
+
+static void FireInts(Hook hook, int count, int a, int b) {
+  const int v[3] = {count, a, b};
+  Fire(hook, PushInts, v);
+}
+
+/* Entrance table: every $003E value with the level it belongs to. */
+typedef struct EntranceInfo {
+  uint8_t id;
+  uint16_t level; /* main entrance of the level, 0xffff for none */
+  const char *kind; /* main, checkpoint, bonus, bonus_exit, warp, map, shop, other */
+  uint8_t world;
+  uint8_t order; /* 1.. in the game's level order on main entrances, else 0 */
+  const char *name, *raw;
+} EntranceInfo;
+static const EntranceInfo kEntrances[] = {
+#include "dkc1_mod_levels.inc"
+};
+static const char *const kWorldNames[] = {
+  "", "Kongo Jungle", "Monkey Mines", "Vine Valley", "Gorilla Glacier",
+  "Kremkroc Industries, Inc.", "Chimp Caverns", "Gang-Plank Galleon"};
+
+static const EntranceInfo *FindEntrance(unsigned id) {
+  for (size_t i = 0; i < sizeof kEntrances / sizeof *kEntrances; i++)
+    if (kEntrances[i].id == id) return &kEntrances[i];
+  return NULL;
+}
+
+/* The level an entrance belongs to; unknown ones stand for themselves. */
+static uint16_t LevelOf(unsigned entrance) {
+  const EntranceInfo *e = FindEntrance(entrance);
+  return e && e->level != 0xffff ? e->level : (uint16_t)entrance;
+}
+
+static const char *StartKind(unsigned entrance) {
+  const EntranceInfo *e = FindEntrance(entrance);
+  return e ? e->kind : "other";
+}
+
+static int PushLevelInit(lua_State *L, const void *ctx) {
+  (void)ctx;
+  lua_pushinteger(L, s_session.level);
+  lua_pushstring(L, StartKind(s_session.start));
+  return 2;
+}
+
+static GameSnapshot TakeSnapshot(void) {
+  GameSnapshot s;
+  s.valid = true;
+  s.in_level = Read16(0x0032) == 0 && g_ram[0x00d5] != 0;
+  s.end_state = g_ram[0x1929];
+  s.visible = (g_ram[0x051a] & 0x8f) == 0x0f;
+  s.entrance = Read16(0x003e);
+  s.bananas = Read16(0x057b);
+  s.lives = Read16(0x0575);
+  s.letters = Read16(0x057f);
+  s.kong = Read16(0x056f);
+  return s;
+}
+
+void Dkc1ModsBeforeFrame(uint32_t *input) {
+  if (!s_initialized || !input) return;
+  uint32_t value = *input;
+  for (int i = 0; i < s_mod_count; i++) {
+    Mod *m = &s_mods[i];
+    for (int h = 0; m->L && h < m->hook_count[kHookBeforeUpdate]; h++) {
+      lua_State *L = m->L;
+      lua_rawgeti(L, LUA_REGISTRYINDEX, m->hooks[kHookBeforeUpdate][h]);
+      lua_pushinteger(L, value & 0xfff);
+      lua_pushinteger(L, (value >> 12) & 0xfff);
+      if (!CallMod(m, 2, 2, kCallBudget)) break;
+      if (lua_isinteger(L, -2))
+        value = (value & ~0xfffu) | ((uint32_t)lua_tointeger(L, -2) & 0xfff);
+      if (lua_isinteger(L, -1))
+        value = (value & ~0xfff000u) |
+                (((uint32_t)lua_tointeger(L, -1) & 0xfff) << 12);
+      lua_pop(L, 2);
+    }
+  }
+  *input = value;
+  s_input_prev = s_input_now;
+  s_input_now = value;
+}
+
+static void EndSession(void) {
+  if (!s_session.active) return;
+  s_session.active = false;
+  FireInts(kHookLevelExit, 2, s_session.level, s_session.reason);
+}
+
+static void UpdateSession(const GameSnapshot *now, const GameSnapshot *was) {
+  if (now->in_level) { s_session.in_frames++; s_session.out_frames = 0; }
+  else { s_session.out_frames++; s_session.in_frames = 0; }
+  if (!s_session.active) {
+    if (now->in_level && s_session.in_frames >= kSessionStartFrames) {
+      s_session.active = true;
+      s_session.start = s_session.area = now->entrance;
+      s_session.level = LevelOf(now->entrance);
+      s_session.reason = kLevelExitQuit;
+      s_session.frames = 0;
+      Fire(kHookLevelInit, PushLevelInit, NULL);
+    }
+    return;
+  }
+  if (now->in_level) {
+    s_session.frames++;
+    if (now->entrance != s_session.area &&
+        s_session.in_frames >= kSessionStartFrames) {
+      FireInts(kHookAreaChange, 2, now->entrance, s_session.area);
+      s_session.area = now->entrance;
+    }
+    /* Loading also passes through $1929 values, but always with the screen
+     * dark; the goal and a lost Kong happen in plain view. */
+    if (was && now->end_state != was->end_state && now->visible &&
+        s_session.reason == kLevelExitQuit) {
+      if (now->end_state == 0x01 && s_session.frames > 30) {
+        s_session.reason = kLevelExitComplete;
+        FireInts(kHookLevelComplete, 1, s_session.level, 0);
+      } else if (now->end_state == 0x03) {
+        s_session.reason = kLevelExitDeath;
+        FireInts(kHookDeath, 1, s_session.level, 0);
+      }
+    }
+  }
+  const int gap = s_session.reason == kLevelExitQuit ? kSessionGapFrames : 1;
+  if (!now->in_level && s_session.out_frames >= gap) EndSession();
+}
+
+static void WatchMods(void);
+
+void Dkc1ModsAfterFrame(void) {
+  if (s_initialized) WatchMods();
+  if (!s_initialized || Dkc1ModsEnabledCount() == 0) {
+    s_prev.valid = false;
+    s_session.active = false;
+    return;
+  }
+  /* Read the game before any mod runs, so a mod that rewrites a counter
+   * (infinite lives) cannot hide the change from the events. */
+  const GameSnapshot now = TakeSnapshot();
+  UpdateSession(&now, s_prev.valid ? &s_prev : NULL);
+  if (s_prev.valid) {
+    const GameSnapshot was = s_prev;
+    if (now.lives != was.lives)
+      FireInts(kHookLivesChanged, 2, now.lives, was.lives);
+    if (now.bananas != was.bananas)
+      FireInts(kHookBanana, 2, now.bananas, (int)now.bananas - was.bananas);
+    if (now.letters != was.letters)
+      FireInts(kHookKongLetter, 2, now.letters, now.letters & ~was.letters);
+    if (now.kong != was.kong) FireInts(kHookKongSwap, 2, now.kong, was.kong);
+  }
+  s_prev = now;
+  for (int i = 0; i < s_mod_count; i++) {
+    Mod *m = &s_mods[i];
+    if (!m->L || m->tick_ref == LUA_NOREF) continue;
+    lua_rawgeti(m->L, LUA_REGISTRYINDEX, m->tick_ref);
+    CallMod(m, 0, 0, kCallBudget);
+  }
+  FireSimple(kHookUpdate);
+}
+
+/* Quick-save sidecar ("<state>.mods"): the level session plus one string
+ * per mod from HOOK_ON_STATE_SAVE, handed back on HOOK_ON_STATE_LOAD. */
+enum { kMaxStateData = 256 * 1024 };
+
+bool Dkc1ModsSaveState(const char *path) {
+  if (!s_initialized || !path || Dkc1ModsEnabledCount() == 0) return false;
+  FILE *f = fopen(path, "wb");
+  if (!f) return false;
+  fprintf(f, "DKC1MODSTATE 1\nsession %d %u %u %u %u %d %d %d\n",
+          s_session.active ? 1 : 0, s_session.level, s_session.area,
+          s_session.start, s_session.frames, s_session.reason,
+          s_session.in_frames, s_session.out_frames);
+  for (int i = 0; i < s_mod_count; i++) {
+    Mod *m = &s_mods[i];
+    for (int h = 0; m->L && h < m->hook_count[kHookStateSave]; h++) {
+      lua_rawgeti(m->L, LUA_REGISTRYINDEX, m->hooks[kHookStateSave][h]);
+      if (!CallMod(m, 0, 1, kCallBudget)) break;
+      size_t n = 0;
+      const char *data =
+          lua_type(m->L, -1) == LUA_TSTRING ? lua_tolstring(m->L, -1, &n) : NULL;
+      if (data && n <= kMaxStateData)
+        fprintf(f, "mod %s %d %zu\n", m->id, h, n), fwrite(data, 1, n, f),
+            fputc('\n', f);
+      else if (data)
+        fprintf(stderr, "[mod %s] state data over %d bytes ignored\n", m->id,
+                kMaxStateData);
+      lua_pop(m->L, 1);
+    }
+  }
+  const bool ok = fclose(f) == 0;
+  return ok;
+}
+
+typedef struct { const char *data; size_t size; } StateBlob;
+static int PushStateBlob(lua_State *L, const void *ctx) {
+  const StateBlob *b = ctx;
+  if (b && b->data) lua_pushlstring(L, b->data, b->size);
+  else lua_pushnil(L);
+  return 1;
+}
+
+void Dkc1ModsLoadState(const char *path) {
+  if (!s_initialized) return;
+  s_prev.valid = false;
+  /* The moment before the load ends here: close its level as quit. */
+  EndSession();
+  s_session.in_frames = s_session.out_frames = 0;
+  size_t size = 0;
+  char *file = path ? ReadWholeFile(path, &size) : NULL;
+  if (file && strncmp(file, "DKC1MODSTATE 1\n", 15) != 0) {
+    free(file);
+    file = NULL;
+  }
+  if (file) {
+    int active = 0, reason = kLevelExitQuit, in_frames = 0, out_frames = 0;
+    unsigned level = 0, area = 0, start = 0, frames = 0;
+    if (sscanf(file + 15, "session %d %u %u %u %u %d %d %d", &active, &level,
+               &area, &start, &frames, &reason, &in_frames, &out_frames) == 8 &&
+        active) {
+      /* Resume the saved level silently: no INIT, the mods restore their
+       * own view from their data. */
+      s_session.active = true;
+      s_session.level = (uint16_t)level;
+      s_session.area = (uint16_t)area;
+      s_session.start = (uint16_t)start;
+      s_session.frames = frames;
+      s_session.reason = reason;
+      s_session.in_frames = in_frames;
+    }
+  }
+  for (int i = 0; i < s_mod_count; i++) {
+    Mod *m = &s_mods[i];
+    for (int h = 0; m->L && h < m->hook_count[kHookStateLoad]; h++) {
+      StateBlob blob = {NULL, 0};
+      char header[160];
+      snprintf(header, sizeof header, "\nmod %s %d ", m->id, h);
+      const char *at = file ? strstr(file, header) : NULL;
+      size_t n = 0;
+      if (at && sscanf(at + strlen(header), "%zu", &n) == 1) {
+        const char *body = strchr(at + strlen(header), '\n');
+        if (body && (size_t)(file + size - (body + 1)) >= n)
+          blob.data = body + 1, blob.size = n;
+      }
+      lua_rawgeti(m->L, LUA_REGISTRYINDEX, m->hooks[kHookStateLoad][h]);
+      PushStateBlob(m->L, &blob);
+      if (!CallMod(m, 1, 0, kCallBudget)) break;
+    }
+  }
+  free(file);
+}
+
+void Dkc1ModsOnStateLoaded(void) { Dkc1ModsLoadState(NULL); }
+
+/* ------------------------------------------------------------------------ */
+/* Canvas drawing                                                            */
+
+/* Colours: 0xRRGGBB is opaque; hud.rgba() stores (255 - alpha) in the top
+ * byte so plain hex literals never come out invisible. */
+static void BlendPixel(int x, int y, uint32_t color) {
+  if (x < 0 || y < 0 || x >= s_canvas.w || y >= s_canvas.h) return;
+  const uint32_t alpha = 255u - (color >> 24);
+  if (!alpha) return;
+  uint32_t *p = (uint32_t *)(s_canvas.px + (size_t)y * s_canvas.pitch) + x;
+  if (alpha == 255) {
+    *p = (*p & 0xff000000u) | (color & 0xffffffu);
+    return;
+  }
+  const uint32_t d = *p, inv = 255 - alpha;
+  const uint32_t r = (((color >> 16) & 255) * alpha + ((d >> 16) & 255) * inv) / 255;
+  const uint32_t g = (((color >> 8) & 255) * alpha + ((d >> 8) & 255) * inv) / 255;
+  const uint32_t b = ((color & 255) * alpha + (d & 255) * inv) / 255;
+  *p = (d & 0xff000000u) | (r << 16) | (g << 8) | b;
+}
+
+static void FillRect(int x, int y, int w, int h, uint32_t color) {
+  int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+  int x1 = x + w > s_canvas.w ? s_canvas.w : x + w;
+  int y1 = y + h > s_canvas.h ? s_canvas.h : y + h;
+  for (int yy = y0; yy < y1; yy++)
+    for (int xx = x0; xx < x1; xx++) BlendPixel(xx, yy, color);
+}
+
+/* Decodes one UTF-8 code point; anything outside Latin-1 becomes '?'. */
+static int NextGlyph(const char **s) {
+  const unsigned char *p = (const unsigned char *)*s;
+  int c = *p++;
+  if (c >= 0x80) {
+    int extra = (c & 0xe0) == 0xc0 ? 1 : (c & 0xf0) == 0xe0 ? 2
+              : (c & 0xf8) == 0xf0 ? 3 : 0;
+    int cp = c & (0x3f >> extra);
+    for (int i = 0; i < extra && (*p & 0xc0) == 0x80; i++)
+      cp = (cp << 6) | (*p++ & 0x3f);
+    c = extra ? cp : '?';
+  }
+  *s = (const char *)p;
+  if (c < kDkc1ModFontFirst || c > kDkc1ModFontLast) c = '?';
+  return c;
+}
+
+static int TextWidth(const char *text, int scale) {
+  int best = 0, cur = 0;
+  for (const char *s = text; *s;) {
+    if (*s == '\n') { s++; cur = 0; continue; }
+    NextGlyph(&s);
+    cur += kDkc1ModFontWidth * scale;
+    if (cur > best) best = cur;
+  }
+  return best;
+}
+
+static int TextLines(const char *text) {
+  int lines = 1;
+  for (const char *s = text; *s; s++) lines += *s == '\n';
+  return lines;
+}
+
+static void DrawText(const char *text, int x, int y, uint32_t color,
+                     int scale) {
+  int cx = x;
+  for (const char *s = text; *s;) {
+    if (*s == '\n') {
+      s++;
+      cx = x;
+      y += kDkc1ModFontHeight * scale;
+      continue;
+    }
+    const int c = NextGlyph(&s);
+    const uint8_t *g = kDkc1ModFont[c - kDkc1ModFontFirst];
+    for (int row = 0; row < kDkc1ModFontHeight; row++)
+      for (int col = 0; col < kDkc1ModFontWidth; col++)
+        if (g[row] & (0x80 >> col))
+          FillRect(cx + col * scale, y + row * scale, scale, scale, color);
+    cx += kDkc1ModFontWidth * scale;
+  }
+}
+
+static void DrawImage(const Image *img, int x, int y, int scale, bool flip) {
+  for (int iy = 0; iy < img->h; iy++)
+    for (int ix = 0; ix < img->w; ix++) {
+      const uint32_t p = img->px[iy * img->w + (flip ? img->w - 1 - ix : ix)];
+      const uint32_t a = p >> 24;
+      if (!a) continue;
+      const uint32_t color = ((255u - a) << 24) | (p & 0xffffff);
+      FillRect(x + ix * scale, y + iy * scale, scale, scale, color);
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Lua API                                                                   */
+
+static uint32_t CheckColor(lua_State *L, int idx, uint32_t fallback) {
+  if (lua_isnoneornil(L, idx)) return fallback;
+  return (uint32_t)luaL_checkinteger(L, idx);
+}
+
+static void RequireCanvas(lua_State *L) {
+  if (!s_canvas.active)
+    luaL_error(L, "hud.* drawing only works inside HOOK_ON_HUD_RENDER");
+}
+
+static int L_HookEvent(lua_State *L) {
+  Mod *m = ModOf(L);
+  const lua_Integer hook = luaL_checkinteger(L, 1);
+  luaL_checktype(L, 2, LUA_TFUNCTION);
+  if (hook < 0 || hook >= kHookCount) return luaL_error(L, "unknown hook %d", (int)hook);
+  if (m->hook_count[hook] >= kMaxHooks) return luaL_error(L, "too many hooks");
+  lua_pushvalue(L, 2);
+  m->hooks[hook][m->hook_count[hook]++] = luaL_ref(L, LUA_REGISTRYINDEX);
+  return 0;
+}
+
+static int L_Print(lua_State *L) {
+  Mod *m = ModOf(L);
+  const int n = lua_gettop(L); /* before buffinit, which may push a box */
+  luaL_Buffer b;
+  luaL_buffinit(L, &b);
+  for (int i = 1; i <= n; i++) {
+    if (i > 1) luaL_addchar(&b, '\t');
+    luaL_tolstring(L, i, NULL);
+    luaL_addvalue(&b); /* the only safe way to add a value pushed on top */
+  }
+  luaL_pushresult(&b);
+  fprintf(stderr, "[mod %s] %s\n", m->id, lua_tostring(L, -1));
+  ConsoleLog("[%s] %s", m->id, lua_tostring(L, -1));
+  return 0;
+}
+
+static int L_Notify(lua_State *L) {
+  Dkc1ModsNotify(luaL_checkstring(L, 1));
+  return 0;
+}
+
+static int L_Require(lua_State *L) {
+  Mod *m = ModOf(L);
+  const char *name = luaL_checkstring(L, 1);
+  for (const char *p = name; *p; p++)
+    if (!(isalnum((unsigned char)*p) || *p == '_' || *p == '.' || *p == '-'))
+      return luaL_error(L, "invalid module name '%s'", name);
+  lua_getfield(L, LUA_REGISTRYINDEX, "dkc1_loaded");
+  lua_getfield(L, -1, name);
+  if (!lua_isnil(L, -1)) return 1;
+  lua_pop(L, 1);
+  char rel[256], path[1400];
+  CopyString(rel, sizeof rel, name);
+  for (char *p = rel; *p; p++) if (*p == '.') *p = '/';
+  snprintf(path, sizeof path, "%s/%s.lua", m->dir, rel);
+  if (luaL_loadfilex(L, path, "t") != LUA_OK) return lua_error(L);
+  lua_pushstring(L, name);
+  lua_call(L, 1, 1);
+  if (lua_isnil(L, -1)) { lua_pop(L, 1); lua_pushboolean(L, 1); }
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -3, name);
+  return 1;
+}
+
+static int L_Load(lua_State *L) {
+  /* Text chunks only: precompiled bytecode can break out of the sandbox. */
+  size_t len;
+  const char *code = luaL_checklstring(L, 1, &len);
+  const char *chunk = luaL_optstring(L, 2, "=(load)");
+  if (luaL_loadbufferx(L, code, len, chunk, "t") != LUA_OK) {
+    lua_pushnil(L);
+    lua_insert(L, -2);
+    return 2;
+  }
+  return 1;
+}
+
+/* memory.* ---------------------------------------------------------------- */
+
+static uint32_t CheckWram(lua_State *L, int idx, int size) {
+  const lua_Integer a = luaL_checkinteger(L, idx);
+  lua_Integer off = -1;
+  if (a >= 0 && a < 0x20000) off = a;
+  else if (a >= 0x7e0000 && a <= 0x7fffff) off = a - 0x7e0000;
+  else if ((a & 0xffff) < 0x2000 && (((a >> 16) & 0x7f) < 0x40))
+    off = a & 0x1fff; /* low-RAM mirror in banks $00-$3F/$80-$BF */
+  if (off < 0 || off + size > 0x20000) {
+    char msg[64];
+    snprintf(msg, sizeof msg, "address $%06X is not WRAM", (unsigned)a);
+    luaL_error(L, "%s", msg);
+  }
+  return (uint32_t)off;
+}
+
+static int L_ReadU8(lua_State *L) { lua_pushinteger(L, g_ram[CheckWram(L, 1, 1)]); return 1; }
+static int L_ReadS8(lua_State *L) { lua_pushinteger(L, (int8_t)g_ram[CheckWram(L, 1, 1)]); return 1; }
+static int L_ReadU16(lua_State *L) { lua_pushinteger(L, Read16(CheckWram(L, 1, 2))); return 1; }
+static int L_ReadS16(lua_State *L) { lua_pushinteger(L, (int16_t)Read16(CheckWram(L, 1, 2))); return 1; }
+static int L_ReadU24(lua_State *L) {
+  const uint32_t o = CheckWram(L, 1, 3);
+  lua_pushinteger(L, g_ram[o] | g_ram[o + 1] << 8 | g_ram[o + 2] << 16);
+  return 1;
+}
+static int L_WriteU8(lua_State *L) {
+  g_ram[CheckWram(L, 1, 1)] = (uint8_t)luaL_checkinteger(L, 2);
+  return 0;
+}
+static int L_WriteU16(lua_State *L) {
+  Write16(CheckWram(L, 1, 2), (uint16_t)luaL_checkinteger(L, 2));
+  return 0;
+}
+static int L_ReadBytes(lua_State *L) {
+  const lua_Integer n = luaL_checkinteger(L, 2);
+  if (n < 0 || n > 0x20000) return luaL_error(L, "bad length");
+  const uint32_t o = CheckWram(L, 1, (int)n);
+  lua_pushlstring(L, (const char *)g_ram + o, (size_t)n);
+  return 1;
+}
+static int L_WriteBytes(lua_State *L) {
+  size_t n;
+  const char *s = luaL_checklstring(L, 2, &n);
+  const uint32_t o = CheckWram(L, 1, (int)n);
+  memcpy(g_ram + o, s, n);
+  return 0;
+}
+
+/* rom.* ------------------------------------------------------------------- */
+
+static size_t CheckRom(lua_State *L, int idx) {
+  if (!s_config.rom || !s_config.rom_size) luaL_error(L, "no ROM loaded");
+  const lua_Integer a = luaL_checkinteger(L, idx);
+  /* DKC is HiROM: banks $C0-$FF (and $40-$7D) map linearly; $00-$3F and
+   * $80-$BF expose the upper halves. */
+  const uint32_t bank = (uint32_t)(a >> 16) & 0xff, addr = (uint32_t)a & 0xffff;
+  if ((bank & 0x7f) < 0x40 && addr < 0x8000) {
+    char msg[64];
+    snprintf(msg, sizeof msg, "$%06X is not ROM", (unsigned)a);
+    luaL_error(L, "%s", msg);
+  }
+  return (((bank & 0x3f) << 16) | addr) % s_config.rom_size;
+}
+static int L_RomU8(lua_State *L) { lua_pushinteger(L, s_config.rom[CheckRom(L, 1)]); return 1; }
+static int L_RomU16(lua_State *L) {
+  const size_t o = CheckRom(L, 1);
+  lua_pushinteger(L, s_config.rom[o] | s_config.rom[(o + 1) % s_config.rom_size] << 8);
+  return 1;
+}
+static int L_RomSize(lua_State *L) { lua_pushinteger(L, (lua_Integer)s_config.rom_size); return 1; }
+
+/* ppu.* ------------------------------------------------------------------- */
+
+static int L_GetColor(lua_State *L) {
+  const lua_Integer i = luaL_checkinteger(L, 1);
+  luaL_argcheck(L, i >= 0 && i < 256, 1, "colour index 0..255");
+  const uint16_t c = g_ppu->cgram[i];
+  lua_pushinteger(L, c & 31);
+  lua_pushinteger(L, (c >> 5) & 31);
+  lua_pushinteger(L, (c >> 10) & 31);
+  return 3;
+}
+static int L_SetColor(lua_State *L) {
+  const lua_Integer i = luaL_checkinteger(L, 1);
+  luaL_argcheck(L, i >= 0 && i < 256, 1, "colour index 0..255");
+  const int r = (int)luaL_checkinteger(L, 2) & 31;
+  const int g = (int)luaL_checkinteger(L, 3) & 31;
+  const int b = (int)luaL_checkinteger(L, 4) & 31;
+  g_ppu->cgram[i] = (uint16_t)(r | g << 5 | b << 10);
+  return 0;
+}
+static int L_Scroll(lua_State *L) {
+  const lua_Integer layer = luaL_optinteger(L, 1, 1);
+  luaL_argcheck(L, layer >= 1 && layer <= 4, 1, "BG layer 1..4");
+  lua_pushinteger(L, g_ppu->hScroll[layer - 1] & 0x3ff);
+  lua_pushinteger(L, g_ppu->vScroll[layer - 1] & 0x3ff);
+  return 2;
+}
+static int L_ReadVram(lua_State *L) {
+  const lua_Integer w = luaL_checkinteger(L, 1);
+  luaL_argcheck(L, w >= 0 && w < 0x8000, 1, "VRAM word 0..0x7FFF");
+  lua_pushinteger(L, g_ppu->vram[w]);
+  return 1;
+}
+static int L_WriteVram(lua_State *L) {
+  const lua_Integer w = luaL_checkinteger(L, 1);
+  luaL_argcheck(L, w >= 0 && w < 0x8000, 1, "VRAM word 0..0x7FFF");
+  g_ppu->vram[w] = (uint16_t)luaL_checkinteger(L, 2);
+  return 0;
+}
+
+/* input.* ----------------------------------------------------------------- */
+
+static int CheckPlayer(lua_State *L, int idx) {
+  const lua_Integer p = luaL_optinteger(L, idx, 1);
+  luaL_argcheck(L, p == 1 || p == 2, idx, "player 1 or 2");
+  return (int)(p - 1) * 12;
+}
+static int L_Held(lua_State *L) {
+  lua_pushinteger(L, (s_input_now >> CheckPlayer(L, 1)) & 0xfff);
+  return 1;
+}
+static int L_Pressed(lua_State *L) {
+  const int sh = CheckPlayer(L, 1);
+  lua_pushinteger(L, ((s_input_now & ~s_input_prev) >> sh) & 0xfff);
+  return 1;
+}
+
+/* dkc.* ------------------------------------------------------------------- */
+
+static int L_Frame(lua_State *L) { lua_pushinteger(L, snes_frame_counter); return 1; }
+static int L_Bananas(lua_State *L) { lua_pushinteger(L, Read16(0x057b)); return 1; }
+static int L_SetBananas(lua_State *L) {
+  const lua_Integer v = luaL_checkinteger(L, 1);
+  luaL_argcheck(L, v >= 0 && v <= 999, 1, "0..999");
+  Write16(0x057b, (uint16_t)v);
+  return 0;
+}
+static int L_Lives(lua_State *L) { lua_pushinteger(L, (int16_t)Read16(0x0575)); return 1; }
+static int L_SetLives(lua_State *L) {
+  const lua_Integer v = luaL_checkinteger(L, 1);
+  luaL_argcheck(L, v >= 0 && v <= 99, 1, "0..99");
+  Write16(0x0575, (uint16_t)v);
+  Write16(0x0577, (uint16_t)v);
+  return 0;
+}
+static int L_Kong(lua_State *L) { lua_pushinteger(L, Read16(0x056f)); return 1; }
+static int L_Letters(lua_State *L) { lua_pushinteger(L, Read16(0x057f)); return 1; }
+static int L_SetLetters(lua_State *L) {
+  Write16(0x057f, (uint16_t)(luaL_checkinteger(L, 1) & 0x0f));
+  return 0;
+}
+static int L_Camera(lua_State *L) {
+  lua_pushinteger(L, Read16(0x088b));
+  lua_pushinteger(L, Read16(0x0895));
+  return 2;
+}
+static int L_Level(lua_State *L) {
+  if (s_session.active) lua_pushinteger(L, s_session.level);
+  else lua_pushnil(L);
+  return 1;
+}
+static int L_Area(lua_State *L) { lua_pushinteger(L, Read16(0x003e)); return 1; }
+static int L_InLevel(lua_State *L) {
+  lua_pushboolean(L, s_session.active && Read16(0x0032) == 0 &&
+                         g_ram[0x00d5] != 0);
+  return 1;
+}
+static int L_LevelFrames(lua_State *L) {
+  lua_pushinteger(L, s_session.active ? (lua_Integer)s_session.frames : 0);
+  return 1;
+}
+static void PushEntrance(lua_State *L, const EntranceInfo *e) {
+  lua_createtable(L, 0, 8);
+  lua_pushinteger(L, e->id);
+  lua_setfield(L, -2, "id");
+  if (e->level != 0xffff) {
+    lua_pushinteger(L, e->level);
+    lua_setfield(L, -2, "level");
+  }
+  lua_pushstring(L, e->kind);
+  lua_setfield(L, -2, "kind");
+  lua_pushinteger(L, e->world);
+  lua_setfield(L, -2, "world");
+  lua_pushstring(L, kWorldNames[e->world]);
+  lua_setfield(L, -2, "world_name");
+  lua_pushstring(L, e->name);
+  lua_setfield(L, -2, "name");
+  lua_pushstring(L, e->raw);
+  lua_setfield(L, -2, "raw");
+}
+
+static int L_EntranceInfo(lua_State *L) {
+  const lua_Integer id =
+      lua_isnoneornil(L, 1) ? Read16(0x003e) : luaL_checkinteger(L, 1);
+  const EntranceInfo *e = id >= 0 && id <= 0xff ? FindEntrance((unsigned)id) : NULL;
+  if (e) PushEntrance(L, e);
+  else lua_pushnil(L);
+  return 1;
+}
+
+static int L_LevelName(lua_State *L) {
+  lua_Integer id;
+  if (!lua_isnoneornil(L, 1)) id = luaL_checkinteger(L, 1);
+  else if (s_session.active) id = s_session.level;
+  else { lua_pushnil(L); return 1; }
+  const EntranceInfo *e = id >= 0 && id <= 0xff ? FindEntrance((unsigned)id) : NULL;
+  if (e && (e->level != 0xffff || !strcmp(e->kind, "bonus"))) lua_pushstring(L, e->name);
+  else lua_pushnil(L);
+  return 1;
+}
+
+/* Every level in the game's order: {id, name, world, world_name}. */
+static int L_Levels(lua_State *L) {
+  lua_newtable(L);
+  int n = 0;
+  for (int order = 1; order <= 64; order++)
+    for (size_t i = 0; i < sizeof kEntrances / sizeof *kEntrances; i++) {
+      const EntranceInfo *e = &kEntrances[i];
+      if (e->order != order) continue;
+      PushEntrance(L, e);
+      lua_rawseti(L, -2, ++n);
+    }
+  return 1;
+}
+
+static int L_LevelStart(lua_State *L) {
+  if (s_session.active) lua_pushstring(L, StartKind(s_session.start));
+  else lua_pushnil(L);
+  return 1;
+}
+
+static int L_GameMode(lua_State *L) { lua_pushinteger(L, Read16(0x0032)); return 1; }
+
+static const struct { const char *field; uint32_t base; bool is_signed; } kActorView[] = {
+  {"id", 0x0d45, false},  {"x", 0x0b19, false},     {"y", 0x0bc1, false},
+  {"vx", 0x0e89, true},   {"vy", 0x0ef1, true},     {"anim", 0x10d1, false},
+  {"pose", 0x0d11, false}, {"flags", 0x0c69, false}, {"state", 0x1029, false},
+};
+
+static bool ValidSlot(lua_Integer slot) {
+  return slot >= kActorFirst && slot <= kActorLast && !(slot & 1);
+}
+
+static void PushActor(lua_State *L, int slot) {
+  lua_createtable(L, 0, 10);
+  lua_pushinteger(L, slot);
+  lua_setfield(L, -2, "slot");
+  for (size_t i = 0; i < sizeof kActorView / sizeof *kActorView; i++) {
+    const uint16_t v = Read16(kActorView[i].base + (uint32_t)slot);
+    lua_pushinteger(L, kActorView[i].is_signed ? (int16_t)v : v);
+    lua_setfield(L, -2, kActorView[i].field);
+  }
+}
+
+static int L_Actor(lua_State *L) {
+  const lua_Integer slot = luaL_checkinteger(L, 1);
+  if (!ValidSlot(slot)) { lua_pushnil(L); return 1; }
+  PushActor(L, (int)slot);
+  return 1;
+}
+
+static int L_Actors(lua_State *L) {
+  lua_newtable(L);
+  int n = 0;
+  for (int slot = kActorFirst; slot <= kActorLast; slot += kActorStep)
+    if (Read16(0x0d45 + (uint32_t)slot) != 0) {
+      PushActor(L, slot);
+      lua_rawseti(L, -2, ++n);
+    }
+  return 1;
+}
+
+/* The Kong under control: $056F is 1 for Donkey and 2 for Diddy, which are
+ * actor ids 1 and 2. */
+static int PlayerSlot(void) {
+  const uint16_t want = Read16(0x056f);
+  int fallback = -1;
+  for (int slot = kActorFirst; slot <= kActorLast; slot += kActorStep) {
+    const uint16_t id = Read16(0x0d45 + (uint32_t)slot);
+    if (id == want) return slot;
+    if ((id == 1 || id == 2) && fallback < 0) fallback = slot;
+  }
+  return fallback;
+}
+
+static int L_Player(lua_State *L) {
+  const int slot = PlayerSlot();
+  if (slot < 0) { lua_pushnil(L); return 1; }
+  PushActor(L, slot);
+  return 1;
+}
+
+static int L_SetActor(lua_State *L) {
+  const lua_Integer slot = luaL_checkinteger(L, 1);
+  const char *field = luaL_checkstring(L, 2);
+  const lua_Integer value = luaL_checkinteger(L, 3);
+  luaL_argcheck(L, ValidSlot(slot), 1, "actor slot is an even offset $02..$32");
+  for (size_t i = 0; i < sizeof kActorView / sizeof *kActorView; i++)
+    if (strcmp(kActorView[i].field, field) == 0) {
+      Write16(kActorView[i].base + (uint32_t)slot, (uint16_t)value);
+      return 0;
+    }
+  for (size_t i = 0; i < sizeof kDkc1ModActorFields / sizeof *kDkc1ModActorFields; i++)
+    if (strcmp(kDkc1ModActorFields[i].name, field) == 0) {
+      Write16(kDkc1ModActorFields[i].base + (uint32_t)slot, (uint16_t)value);
+      return 0;
+    }
+  return luaL_error(L, "unknown actor field '%s'", field);
+}
+
+static int L_WorldToScreen(lua_State *L) {
+  const lua_Integer x = luaL_checkinteger(L, 1);
+  const lua_Integer y = luaL_checkinteger(L, 2);
+  /* Actor X runs with the camera; actor Y grows upward from a 510-pixel
+   * baseline while the camera Y ($0895) grows downward. Measured on Jungle
+   * Hijinxs (ground, palm tops and a moving camera); other level heights
+   * are unverified, hence "experimental" in the docs. */
+  const int extra = (Dkc1VideoWidth() - 256) / 2;
+  lua_pushinteger(L, x - Read16(0x088b) + extra);
+  lua_pushinteger(L, 510 - y - (int16_t)Read16(0x0895));
+  return 2;
+}
+
+/* hud.* ------------------------------------------------------------------- */
+
+static int L_HudWidth(lua_State *L) {
+  lua_pushinteger(L, s_canvas.active ? s_canvas.w : Dkc1VideoWidth());
+  return 1;
+}
+static int L_HudHeight(lua_State *L) { lua_pushinteger(L, kFrameHeight); return 1; }
+static int L_Rgba(lua_State *L) {
+  const uint32_t r = (uint32_t)luaL_checkinteger(L, 1) & 255;
+  const uint32_t g = (uint32_t)luaL_checkinteger(L, 2) & 255;
+  const uint32_t b = (uint32_t)luaL_checkinteger(L, 3) & 255;
+  const uint32_t a = (uint32_t)luaL_optinteger(L, 4, 255) & 255;
+  lua_pushinteger(L, (lua_Integer)(((255u - a) << 24) | r << 16 | g << 8 | b));
+  return 1;
+}
+static int L_Rect(lua_State *L) {
+  RequireCanvas(L);
+  FillRect((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
+           (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4),
+           CheckColor(L, 5, 0xffffff));
+  return 0;
+}
+static int L_RectOutline(lua_State *L) {
+  RequireCanvas(L);
+  const int x = (int)luaL_checkinteger(L, 1), y = (int)luaL_checkinteger(L, 2);
+  const int w = (int)luaL_checkinteger(L, 3), h = (int)luaL_checkinteger(L, 4);
+  const uint32_t c = CheckColor(L, 5, 0xffffff);
+  FillRect(x, y, w, 1, c);
+  FillRect(x, y + h - 1, w, 1, c);
+  FillRect(x, y + 1, 1, h - 2, c);
+  FillRect(x + w - 1, y + 1, 1, h - 2, c);
+  return 0;
+}
+static int L_Pixel(lua_State *L) {
+  RequireCanvas(L);
+  BlendPixel((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
+             CheckColor(L, 3, 0xffffff));
+  return 0;
+}
+static int L_Text(lua_State *L) {
+  RequireCanvas(L);
+  const char *text = luaL_checkstring(L, 1);
+  const int x = (int)luaL_checkinteger(L, 2), y = (int)luaL_checkinteger(L, 3);
+  const uint32_t color = CheckColor(L, 4, 0xffffff);
+  const int scale = (int)luaL_optinteger(L, 5, 1);
+  luaL_argcheck(L, scale >= 1 && scale <= 8, 5, "scale 1..8");
+  if (!lua_isnoneornil(L, 6))
+    DrawText(text, x + 1, y + 1, CheckColor(L, 6, 0), scale);
+  DrawText(text, x, y, color, scale);
+  lua_pushinteger(L, TextWidth(text, scale));
+  return 1;
+}
+static int L_Measure(lua_State *L) {
+  const char *text = luaL_checkstring(L, 1);
+  const int scale = (int)luaL_optinteger(L, 2, 1);
+  lua_pushinteger(L, TextWidth(text, scale));
+  lua_pushinteger(L, TextLines(text) * kDkc1ModFontHeight * scale);
+  return 2;
+}
+static int L_LoadImage(lua_State *L) {
+  Mod *m = ModOf(L);
+  const char *name = luaL_checkstring(L, 1);
+  if (strstr(name, "..")) return luaL_error(L, "image paths stay inside the mod folder");
+  if (m->image_count >= kMaxImages) return luaL_error(L, "too many images");
+  char path[1400];
+  snprintf(path, sizeof path, "%s/%s", m->dir, name);
+  int w, h, n;
+  unsigned char *data = stbi_load(path, &w, &h, &n, 4);
+  if (!data) return luaL_error(L, "cannot load image '%s': %s", name, stbi_failure_reason());
+  if (w > 1024 || h > 1024) {
+    stbi_image_free(data);
+    return luaL_error(L, "image '%s' is larger than 1024x1024", name);
+  }
+  Image *img = &m->images[m->image_count];
+  img->w = w;
+  img->h = h;
+  img->px = malloc((size_t)w * h * 4);
+  for (int i = 0; i < w * h; i++) {
+    const unsigned char *p = data + i * 4;
+    img->px[i] = (uint32_t)p[3] << 24 | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+  }
+  stbi_image_free(data);
+  lua_pushinteger(L, ++m->image_count);
+  return 1;
+}
+static Image *CheckImage(lua_State *L, int idx) {
+  Mod *m = ModOf(L);
+  const lua_Integer h = luaL_checkinteger(L, idx);
+  luaL_argcheck(L, h >= 1 && h <= m->image_count, idx, "not an image handle");
+  return &m->images[h - 1];
+}
+static int L_Image(lua_State *L) {
+  RequireCanvas(L);
+  const Image *img = CheckImage(L, 1);
+  const int scale = (int)luaL_optinteger(L, 4, 1);
+  luaL_argcheck(L, scale >= 1 && scale <= 8, 4, "scale 1..8");
+  DrawImage(img, (int)luaL_checkinteger(L, 2), (int)luaL_checkinteger(L, 3),
+            scale, lua_toboolean(L, 5));
+  return 0;
+}
+static int L_ImageSize(lua_State *L) {
+  const Image *img = CheckImage(L, 1);
+  lua_pushinteger(L, img->w);
+  lua_pushinteger(L, img->h);
+  return 2;
+}
+
+/* mod_storage_* ----------------------------------------------------------- */
+
+static int L_StorageSave(lua_State *L) {
+  const char *key = luaL_checkstring(L, 1);
+  luaL_argcheck(L, strlen(key) > 0 && strlen(key) < 64 && !strchr(key, '=') &&
+                   !strchr(key, '\n'), 1, "key: 1-63 chars, no '=' or newline");
+  const char *value = luaL_tolstring(L, 2, NULL);
+  lua_pushboolean(L, StorageSet(ModOf(L), key, value));
+  return 1;
+}
+static int L_StorageLoad(lua_State *L) {
+  StorageEntry *e = StorageFind(ModOf(L), luaL_checkstring(L, 1));
+  if (e) lua_pushstring(L, e->value);
+  else lua_pushnil(L);
+  return 1;
+}
+static int L_StorageLoadNumber(lua_State *L) {
+  StorageEntry *e = StorageFind(ModOf(L), luaL_checkstring(L, 1));
+  if (e && lua_stringtonumber(L, e->value)) return 1;
+  lua_pushnil(L);
+  return 1;
+}
+static int L_StorageLoadBool(lua_State *L) {
+  StorageEntry *e = StorageFind(ModOf(L), luaL_checkstring(L, 1));
+  if (!e) lua_pushnil(L);
+  else lua_pushboolean(L, strcmp(e->value, "true") == 0 || strcmp(e->value, "1") == 0);
+  return 1;
+}
+static int L_StorageRemove(lua_State *L) {
+  StorageRemove(ModOf(L), luaL_checkstring(L, 1));
+  return 0;
+}
+
+/* hook_mod_menu_* --------------------------------------------------------- */
+
+static Option *NewOption(lua_State *L, OptionKind kind, int fn_index) {
+  Mod *m = ModOf(L);
+  if (m->option_count >= kMaxOptions) luaL_error(L, "too many menu options");
+  luaL_checktype(L, fn_index, LUA_TFUNCTION);
+  Option *o = &m->options[m->option_count++];
+  memset(o, 0, sizeof *o);
+  o->kind = kind;
+  CopyString(o->name, sizeof o->name, luaL_checkstring(L, 1));
+  lua_pushvalue(L, fn_index);
+  o->ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  return o;
+}
+
+static void OptionKey(const Option *o, char *key, size_t size) {
+  snprintf(key, size, "menu:%.56s", o->name);
+}
+
+/* Restores a saved menu value and hands it to the mod once at load. */
+static void OptionRestore(lua_State *L, Option *o) {
+  char key[64];
+  OptionKey(o, key, sizeof key);
+  StorageEntry *e = StorageFind(ModOf(L), key);
+  if (e) {
+    int v = atoi(e->value);
+    if (o->kind == kOptSlider) v = v < o->min ? o->min : v > o->max ? o->max : v;
+    else v = v != 0;
+    o->value = v;
+  }
+  lua_rawgeti(L, LUA_REGISTRYINDEX, o->ref);
+  if (o->kind == kOptCheckbox) lua_pushboolean(L, o->value);
+  else lua_pushinteger(L, o->value);
+  lua_call(L, 1, 0);
+}
+
+static int L_MenuCheckbox(lua_State *L) {
+  Option *o = NewOption(L, kOptCheckbox, 3);
+  o->value = lua_toboolean(L, 2);
+  OptionRestore(L, o);
+  return 0;
+}
+static int L_MenuSlider(lua_State *L) {
+  Option *o = NewOption(L, kOptSlider, 5);
+  o->value = (int)luaL_checkinteger(L, 2);
+  o->min = (int)luaL_checkinteger(L, 3);
+  o->max = (int)luaL_checkinteger(L, 4);
+  luaL_argcheck(L, o->min < o->max, 3, "min must be below max");
+  OptionRestore(L, o);
+  return 0;
+}
+static int L_MenuButton(lua_State *L) {
+  NewOption(L, kOptButton, 2);
+  return 0;
+}
+
+/* Registration ------------------------------------------------------------ */
+
+static void SetFuncs(lua_State *L, const char *table, const luaL_Reg *funcs) {
+  if (table) {
+    lua_newtable(L);
+    luaL_setfuncs(L, funcs, 0);
+    lua_setglobal(L, table);
+  } else {
+    lua_pushglobaltable(L);
+    luaL_setfuncs(L, funcs, 0);
+    lua_pop(L, 1);
+  }
+}
+
+static void RegisterExtraApi(lua_State *L);
+
+static void RegisterApi(lua_State *L) {
+  static const luaL_Reg kLibs[] = {
+    {LUA_GNAME, luaopen_base},       {LUA_TABLIBNAME, luaopen_table},
+    {LUA_STRLIBNAME, luaopen_string}, {LUA_MATHLIBNAME, luaopen_math},
+    {LUA_UTF8LIBNAME, luaopen_utf8}, {LUA_COLIBNAME, luaopen_coroutine},
+    {LUA_OSLIBNAME, luaopen_os},     {NULL, NULL}};
+  for (const luaL_Reg *lib = kLibs; lib->func; lib++) {
+    luaL_requiref(L, lib->name, lib->func, 1);
+    lua_pop(L, 1);
+  }
+  /* Sandbox: no file or process access, no bytecode. */
+  static const char *const kRemovedGlobals[] = {"dofile", "loadfile", NULL};
+  for (const char *const *g = kRemovedGlobals; *g; g++) {
+    lua_pushnil(L);
+    lua_setglobal(L, *g);
+  }
+  lua_getglobal(L, "os");
+  static const char *const kRemovedOs[] = {"execute", "exit", "getenv", "remove",
+                                           "rename", "tmpname", "setlocale", NULL};
+  for (const char *const *f = kRemovedOs; *f; f++) {
+    lua_pushnil(L);
+    lua_setfield(L, -2, *f);
+  }
+  lua_pop(L, 1);
+  lua_getglobal(L, "string");
+  lua_pushnil(L);
+  lua_setfield(L, -2, "dump");
+  lua_pop(L, 1);
+  lua_newtable(L);
+  lua_setfield(L, LUA_REGISTRYINDEX, "dkc1_loaded");
+
+  static const luaL_Reg kGlobals[] = {
+    {"hook_event", L_HookEvent},
+    {"print", L_Print},
+    {"log", L_Print},
+    {"notify", L_Notify},
+    {"require", L_Require},
+    {"load", L_Load},
+    {"mod_storage_save", L_StorageSave},
+    {"mod_storage_load", L_StorageLoad},
+    {"mod_storage_load_number", L_StorageLoadNumber},
+    {"mod_storage_load_bool", L_StorageLoadBool},
+    {"mod_storage_remove", L_StorageRemove},
+    {"hook_mod_menu_checkbox", L_MenuCheckbox},
+    {"hook_mod_menu_slider", L_MenuSlider},
+    {"hook_mod_menu_button", L_MenuButton},
+    {NULL, NULL}};
+  SetFuncs(L, NULL, kGlobals);
+
+  static const luaL_Reg kMemory[] = {
+    {"read_u8", L_ReadU8},   {"read_s8", L_ReadS8},   {"read_u16", L_ReadU16},
+    {"read_s16", L_ReadS16}, {"read_u24", L_ReadU24}, {"write_u8", L_WriteU8},
+    {"write_u16", L_WriteU16}, {"read_bytes", L_ReadBytes},
+    {"write_bytes", L_WriteBytes}, {NULL, NULL}};
+  SetFuncs(L, "memory", kMemory);
+  static const luaL_Reg kRom[] = {
+    {"read_u8", L_RomU8}, {"read_u16", L_RomU16}, {"size", L_RomSize}, {NULL, NULL}};
+  SetFuncs(L, "rom", kRom);
+  static const luaL_Reg kPpu[] = {
+    {"get_color", L_GetColor}, {"set_color", L_SetColor},
+    {"read_vram", L_ReadVram}, {"scroll", L_Scroll}, {"write_vram", L_WriteVram}, {NULL, NULL}};
+  SetFuncs(L, "ppu", kPpu);
+  static const luaL_Reg kInput[] = {
+    {"held", L_Held}, {"pressed", L_Pressed}, {NULL, NULL}};
+  SetFuncs(L, "input", kInput);
+  static const luaL_Reg kHud[] = {
+    {"width", L_HudWidth}, {"height", L_HudHeight}, {"rgba", L_Rgba},
+    {"rect", L_Rect}, {"rect_outline", L_RectOutline}, {"pixel", L_Pixel},
+    {"text", L_Text}, {"measure", L_Measure}, {"load_image", L_LoadImage},
+    {"image", L_Image}, {"image_size", L_ImageSize}, {NULL, NULL}};
+  SetFuncs(L, "hud", kHud);
+  static const luaL_Reg kDkc[] = {
+    {"frame", L_Frame},       {"bananas", L_Bananas},
+    {"set_bananas", L_SetBananas}, {"lives", L_Lives},
+    {"set_lives", L_SetLives}, {"kong", L_Kong},
+    {"kong_letters", L_Letters}, {"set_kong_letters", L_SetLetters},
+    {"camera", L_Camera},     {"level", L_Level},
+    {"area", L_Area},         {"level_frames", L_LevelFrames},
+    {"entrance_info", L_EntranceInfo}, {"level_name", L_LevelName},
+    {"levels", L_Levels},     {"level_start", L_LevelStart},
+    {"in_level", L_InLevel},  {"game_mode", L_GameMode},
+    {"actor", L_Actor},       {"actors", L_Actors},
+    {"player", L_Player},     {"set_actor", L_SetActor},
+    {"world_to_screen", L_WorldToScreen}, {NULL, NULL}};
+  SetFuncs(L, "dkc", kDkc);
+
+  lua_getglobal(L, "dkc");
+  lua_newtable(L);
+  for (size_t i = 0; i < sizeof kDkc1ModWramNames / sizeof *kDkc1ModWramNames; i++) {
+    lua_pushinteger(L, kDkc1ModWramNames[i].offset);
+    lua_setfield(L, -2, kDkc1ModWramNames[i].name);
+  }
+  lua_setfield(L, -2, "wram");
+  lua_newtable(L);
+  for (size_t i = 0; i < sizeof kDkc1ModActorFields / sizeof *kDkc1ModActorFields; i++) {
+    lua_pushinteger(L, kDkc1ModActorFields[i].base);
+    lua_setfield(L, -2, kDkc1ModActorFields[i].name);
+  }
+  lua_setfield(L, -2, "actor_fields");
+  lua_pop(L, 1);
+
+  for (int h = 0; h < kHookCount; h++) {
+    lua_pushinteger(L, h);
+    lua_setglobal(L, kHookNames[h]);
+  }
+  static const struct { const char *name; int bit; } kButtons[] = {
+    {"BUTTON_B", 0},     {"BUTTON_Y", 1},     {"BUTTON_SELECT", 2},
+    {"BUTTON_START", 3}, {"BUTTON_UP", 4},    {"BUTTON_DOWN", 5},
+    {"BUTTON_LEFT", 6},  {"BUTTON_RIGHT", 7}, {"BUTTON_A", 8},
+    {"BUTTON_X", 9},     {"BUTTON_L", 10},    {"BUTTON_R", 11}};
+  for (size_t i = 0; i < sizeof kButtons / sizeof *kButtons; i++) {
+    lua_pushinteger(L, 1 << kButtons[i].bit);
+    lua_setglobal(L, kButtons[i].name);
+  }
+  static const struct { const char *name; int value; } kKongs[] = {
+    {"KONG_DONKEY", 1}, {"KONG_DIDDY", 2},
+    {"LEVEL_EXIT_COMPLETE", kLevelExitComplete},
+    {"LEVEL_EXIT_DEATH", kLevelExitDeath},
+    {"LEVEL_EXIT_QUIT", kLevelExitQuit}};
+  for (size_t i = 0; i < sizeof kKongs / sizeof *kKongs; i++) {
+    lua_pushinteger(L, kKongs[i].value);
+    lua_setglobal(L, kKongs[i].name);
+  }
+
+  Mod *m = ModOf(L);
+  lua_pushstring(L, m->id);
+  lua_setglobal(L, "MOD_ID");
+  lua_pushstring(L, m->name);
+  lua_setglobal(L, "MOD_NAME");
+  lua_pushstring(L, "1.1");
+  lua_setglobal(L, "DKC_MOD_API_VERSION");
+  RegisterExtraApi(L);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Mods menu                                                                 */
+
+enum { kPageMain, kPageMods, kPageOptions };
+
+static struct {
+  bool open;
+  int page;
+  int cursor[3];
+  int mod; /* index whose options are shown */
+} s_menu;
+
+bool Dkc1ModMenuIsOpen(void) { return s_menu.open; }
+static bool s_menu_open_flag(void) { return s_menu.open; }
+void Dkc1ModMenuOpen(void) {
+  if (!s_initialized) return;
+  s_menu.open = true;
+  s_menu.page = kPageMain;
+}
+void Dkc1ModMenuClose(void) { s_menu.open = false; }
+
+static int MainItemCount(void) { return s_config.open_folder ? 4 : 3; }
+
+static void InvokeOption(Mod *m, Option *o) {
+  if (!m->L) return;
+  if (o->kind != kOptButton) {
+    char key[64], value[16];
+    OptionKey(o, key, sizeof key);
+    snprintf(value, sizeof value, "%d", o->value);
+    StorageSet(m, key, value);
+  }
+  lua_rawgeti(m->L, LUA_REGISTRYINDEX, o->ref);
+  int n = 0;
+  if (o->kind == kOptCheckbox) { lua_pushboolean(m->L, o->value); n = 1; }
+  else if (o->kind == kOptSlider) { lua_pushinteger(m->L, o->value); n = 1; }
+  CallMod(m, n, 0, kCallBudget);
+}
+
+static void ToggleMod(Mod *m) {
+  char other[96];
+  if (!m->enabled && IncompatibleWithEnabled(m, other, sizeof other)) {
+    char note[200];
+    snprintf(note, sizeof note, "'%s' es incompatible con '%s'", m->name, other);
+    Dkc1ModsNotify(note);
+    return;
+  }
+  m->enabled = !m->enabled;
+  if (m->enabled) {
+    if (ModLoad(m)) {
+      /* Fire the load hook for this mod alone. */
+      for (int h = 0; m->L && h < m->hook_count[kHookModsLoaded]; h++) {
+        lua_rawgeti(m->L, LUA_REGISTRYINDEX, m->hooks[kHookModsLoaded][h]);
+        CallMod(m, 0, 0, kCallBudget);
+      }
+    }
+  } else {
+    ModUnload(m);
+    m->errored = false;
+    m->error[0] = 0;
+  }
+  SaveEnabledList();
+}
+
+void Dkc1ModMenuInput(int action) {
+  if (!s_menu.open) return;
+  int *cur = &s_menu.cursor[s_menu.page];
+  int count = s_menu.page == kPageMain ? MainItemCount()
+            : s_menu.page == kPageMods ? s_mod_count
+            : (s_menu.mod < s_mod_count ? s_mods[s_menu.mod].option_count : 0);
+  if (action == kDkc1ModMenuBack) {
+    if (s_menu.page == kPageMain) s_menu.open = false;
+    else s_menu.page = s_menu.page == kPageOptions ? kPageMods : kPageMain;
+    return;
+  }
+  if (action == kDkc1ModMenuUp && count) *cur = (*cur + count - 1) % count;
+  if (action == kDkc1ModMenuDown && count) *cur = (*cur + 1) % count;
+  if (*cur >= count) *cur = count ? count - 1 : 0;
+  if (s_menu.page == kPageMain && action == kDkc1ModMenuAccept) {
+    if (*cur == 0) s_menu.open = false;
+    else if (*cur == 1) { s_menu.page = kPageMods; }
+    else if (*cur == 2) Dkc1ModsReload();
+    else if (*cur == 3 && s_config.open_folder) s_config.open_folder(s_dirs[0]);
+  } else if (s_menu.page == kPageMods && count) {
+    Mod *m = &s_mods[*cur];
+    if (action == kDkc1ModMenuAccept) ToggleMod(m);
+    else if (action == kDkc1ModMenuRight && m->L && m->option_count) {
+      s_menu.mod = *cur;
+      s_menu.page = kPageOptions;
+      s_menu.cursor[kPageOptions] = 0;
+    }
+  } else if (s_menu.page == kPageOptions && count) {
+    Mod *m = &s_mods[s_menu.mod];
+    Option *o = &m->options[*cur];
+    if (o->kind == kOptSlider &&
+        (action == kDkc1ModMenuLeft || action == kDkc1ModMenuRight)) {
+      const int step = o->max - o->min > 40 ? (o->max - o->min) / 20 : 1;
+      o->value += action == kDkc1ModMenuLeft ? -step : step;
+      if (o->value < o->min) o->value = o->min;
+      if (o->value > o->max) o->value = o->max;
+      InvokeOption(m, o);
+    } else if (action == kDkc1ModMenuAccept) {
+      if (o->kind == kOptCheckbox) o->value = !o->value;
+      InvokeOption(m, o);
+    }
+    if (!m->L) s_menu.page = kPageMods; /* the callback failed */
+  }
+}
+
+static const uint32_t kMenuBg = 0x30101018u;   /* ~80% opaque */
+static const uint32_t kMenuHi = 0x00f0c030u;
+static const uint32_t kMenuText = 0x00f0f0f0u;
+static const uint32_t kMenuDim = 0x00909098u;
+static const uint32_t kMenuErr = 0x00ff6060u;
+
+static void WrapText(const char *text, int x, int y, int max_chars,
+                     int max_lines, uint32_t color) {
+  char line[128];
+  const char *p = text;
+  for (int l = 0; l < max_lines && *p; l++) {
+    int n = (int)strlen(p);
+    if (n > max_chars) {
+      n = max_chars;
+      while (n > 0 && p[n] != ' ') n--;
+      if (n == 0) n = max_chars;
+    }
+    if (n >= (int)sizeof line) n = (int)sizeof line - 1;
+    memcpy(line, p, (size_t)n);
+    line[n] = 0;
+    DrawText(line, x, y + l * kDkc1ModFontHeight, color, 1);
+    p += n;
+    while (*p == ' ') p++;
+  }
+}
+
+static void DrawMenu(void) {
+  const int w = s_canvas.w, h = s_canvas.h;
+  const int panel_w = w < 248 ? w - 8 : 240;
+  const int x0 = (w - panel_w) / 2, y0 = 12;
+  const int panel_h = h - 24;
+  FillRect(x0, y0, panel_w, panel_h, kMenuBg);
+  FillRect(x0, y0, panel_w, 1, kMenuHi);
+  FillRect(x0, y0 + panel_h - 1, panel_w, 1, kMenuHi);
+  const int tx = x0 + 8;
+  int y = y0 + 6;
+  const int max_chars = (panel_w - 16) / kDkc1ModFontWidth;
+  const int rows = 12;
+  if (s_menu.page == kPageMain) {
+    DrawText("MENÚ", tx, y, kMenuHi, 2);
+    y += 28;
+    char mods_label[64];
+    snprintf(mods_label, sizeof mods_label, "Mods (%d activos de %d)",
+             Dkc1ModsEnabledCount(), s_mod_count);
+    const char *items[4] = {"Continuar", mods_label, "Recargar mods",
+                            "Abrir carpeta de mods"};
+    for (int i = 0; i < MainItemCount(); i++) {
+      const bool sel = s_menu.cursor[kPageMain] == i;
+      DrawText(sel ? ">" : " ", tx, y, kMenuHi, 1);
+      DrawText(items[i], tx + 10, y, sel ? kMenuHi : kMenuText, 1);
+      y += 14;
+    }
+    WrapText("Esc/B: volver   Intro/A: elegir", tx, y0 + panel_h - 26,
+             max_chars, 1, kMenuDim);
+    WrapText(s_dirs[0], tx, y0 + panel_h - 14, max_chars, 1, kMenuDim);
+    return;
+  }
+  if (s_menu.page == kPageMods) {
+    DrawText("MODS", tx, y, kMenuHi, 2);
+    y += 26;
+    if (!s_mod_count) {
+      WrapText("No hay mods. Copia una carpeta con main.lua (o un archivo "
+               ".lua) en la carpeta de mods y elige Recargar mods.",
+               tx, y, max_chars, 6, kMenuText);
+      return;
+    }
+    const int cur = s_menu.cursor[kPageMods];
+    int first = cur - rows / 2;
+    if (first > s_mod_count - rows) first = s_mod_count - rows;
+    if (first < 0) first = 0;
+    for (int i = first; i < s_mod_count && i < first + rows; i++) {
+      const Mod *m = &s_mods[i];
+      const bool sel = cur == i;
+      char label[160];
+      snprintf(label, sizeof label, "[%c] %.*s%s", m->enabled ? 'x' : ' ',
+               max_chars - 8, m->name,
+               m->L && m->option_count ? " >" : "");
+      DrawText(sel ? ">" : " ", tx, y, kMenuHi, 1);
+      DrawText(label, tx + 10, y,
+               m->errored ? kMenuErr : sel ? kMenuHi : kMenuText, 1);
+      y += 11;
+    }
+    const Mod *m = &s_mods[cur];
+    int fy = y0 + panel_h - 50;
+    FillRect(x0 + 4, fy - 4, panel_w - 8, 1, kMenuDim);
+    if (m->errored) {
+      WrapText(m->error, tx, fy, max_chars, 3, kMenuErr);
+    } else {
+      char info[400];
+      snprintf(info, sizeof info, "%s%s%s%s%s", m->description,
+               m->author[0] ? "  Autor: " : "", m->author,
+               m->version[0] ? "  v" : "", m->version);
+      WrapText(info, tx, fy, max_chars, 3, kMenuDim);
+    }
+    WrapText("A: activar   >: opciones   B: volver", tx,
+             y0 + panel_h - 14, max_chars, 1, kMenuDim);
+    return;
+  }
+  Mod *m = &s_mods[s_menu.mod];
+  DrawText(m->name, tx, y, kMenuHi, 1);
+  y += 16;
+  for (int i = 0; i < m->option_count; i++) {
+    const Option *o = &m->options[i];
+    const bool sel = s_menu.cursor[kPageOptions] == i;
+    char label[128];
+    if (o->kind == kOptCheckbox)
+      snprintf(label, sizeof label, "[%c] %s", o->value ? 'x' : ' ', o->name);
+    else if (o->kind == kOptSlider)
+      snprintf(label, sizeof label, "%s: < %d >", o->name, o->value);
+    else
+      snprintf(label, sizeof label, "%s", o->name);
+    DrawText(sel ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawText(label, tx + 10, y, sel ? kMenuHi : kMenuText, 1);
+    y += 12;
+  }
+  WrapText("A: cambiar   </>: ajustar   B: volver", tx, y0 + panel_h - 14,
+           max_chars, 1, kMenuDim);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Overlay                                                                   */
+
+static bool ConsoleVisible(void);
+static void DrawConsole(void);
+
+static bool OverlayNeeded(void) {
+  if (s_menu.open || ConsoleVisible()) return true;
+  for (int i = 0; i < kMaxNotes; i++)
+    if (s_notes[i].frames > 0) return true;
+  for (int i = 0; i < s_mod_count; i++)
+    if (s_mods[i].L && s_mods[i].hook_count[kHookHudRender]) return true;
+  return false;
+}
+
+static void DrawNotes(void) {
+  int y = 4;
+  for (int i = 0; i < kMaxNotes; i++) {
+    if (s_notes[i].frames <= 0) continue;
+    const int tw = TextWidth(s_notes[i].text, 1);
+    const int w = tw + 8 > s_canvas.w ? s_canvas.w : tw + 8;
+    const int x = (s_canvas.w - w) / 2;
+    const uint32_t fade = s_notes[i].frames < 30
+        ? (uint32_t)(255 - s_notes[i].frames * 255 / 30) : 0;
+    const uint32_t bg_alpha = 0x40u + fade * (255u - 0x40u) / 255u;
+    FillRect(x, y, w, 14, (bg_alpha << 24) | 0x101018u);
+    DrawText(s_notes[i].text, x + 4, y + 2, (fade << 24) | 0xffffffu, 1);
+    y += 16;
+  }
+}
+
+static void DrawEverything(bool advance_notes) {
+  s_canvas.active = true;
+  for (int i = 0; i < s_mod_count; i++) {
+    Mod *m = &s_mods[i];
+    for (int h = 0; m->L && h < m->hook_count[kHookHudRender]; h++) {
+      lua_rawgeti(m->L, LUA_REGISTRYINDEX, m->hooks[kHookHudRender][h]);
+      if (!CallMod(m, 0, 0, kCallBudget)) break;
+    }
+  }
+  DrawNotes();
+  if (advance_notes)
+    for (int i = 0; i < kMaxNotes; i++)
+      if (s_notes[i].frames > 0) s_notes[i].frames--;
+  if (ConsoleVisible()) DrawConsole();
+  if (s_menu.open) DrawMenu();
+  s_canvas.active = false;
+}
+
+static bool BindCanvas(void) {
+  if (!g_ppu || !g_ppu->renderBuffer) return false;
+  s_canvas.px = g_ppu->renderBuffer;
+  s_canvas.pitch = (size_t)g_ppu->renderPitch;
+  s_canvas.w = Dkc1VideoWidth();
+  s_canvas.h = kFrameHeight;
+  if (s_canvas.w > kMaxFrameWidth) s_canvas.w = kMaxFrameWidth;
+  return s_canvas.w > 0;
+}
+
+void Dkc1ModsDrawOverlay(void) {
+  s_clean_valid = false;
+  if (!s_initialized || !OverlayNeeded() || !BindCanvas()) return;
+  for (int y = 0; y < s_canvas.h; y++)
+    memcpy(s_clean + (size_t)y * s_canvas.w * 4,
+           s_canvas.px + (size_t)y * s_canvas.pitch, (size_t)s_canvas.w * 4);
+  s_clean_w = s_canvas.w;
+  s_clean_h = s_canvas.h;
+  s_clean_valid = true;
+  DrawEverything(true);
+}
+
+void Dkc1ModsRedrawOverlay(void) {
+  if (!s_initialized || !BindCanvas()) return;
+  if (!s_clean_valid || s_clean_w != s_canvas.w) {
+    /* First paused frame: the buffer still holds a clean game image. */
+    Dkc1ModsDrawOverlay();
+    return;
+  }
+  for (int y = 0; y < s_canvas.h; y++)
+    memcpy(s_canvas.px + (size_t)y * s_canvas.pitch,
+           s_clean + (size_t)y * s_canvas.w * 4, (size_t)s_canvas.w * 4);
+  DrawEverything(true);
+}
+
+
+/* ------------------------------------------------------------------------ */
+/* Audio: sounds (decoded whole) and music (streamed OGG or whole WAV),     */
+/* mixed into the host's game audio after the SNES APU and MSU-1.           */
+
+typedef struct ModSound {
+  int16_t *pcm; /* interleaved stereo */
+  int frames, rate;
+} ModSound;
+
+typedef struct ModMusic {
+  stb_vorbis *vorbis;     /* streamed OGG, or NULL for WAV */
+  ModSound wav;           /* whole WAV */
+  int rate;
+  bool playing, loop;
+  float volume;
+  int16_t buf[4096 * 2];
+  int buf_frames, buf_pos;
+  double frac;
+} ModMusic;
+
+enum { kMaxVoices = 32, kMaxSoundSeconds = 60 };
+static struct {
+  bool active;
+  Mod *mod;
+  ModSound *sound;
+  double pos, step;
+  float left, right;
+  uint32_t id;
+} s_voices[kMaxVoices];
+static uint32_t s_next_voice_id = 1;
+
+static bool EndsWith(const char *s, const char *suffix) {
+  size_t a = strlen(s), b = strlen(suffix);
+  if (a < b) return false;
+  for (size_t i = 0; i < b; i++)
+    if (tolower((unsigned char)s[a - b + i]) != suffix[i]) return false;
+  return true;
+}
+
+static uint32_t Le32(const uint8_t *p) {
+  return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* PCM WAV (8/16-bit, mono/stereo) to interleaved stereo int16. */
+static bool LoadWav(const char *path, ModSound *out, char *err, size_t errsz) {
+  size_t size;
+  uint8_t *data = (uint8_t *)ReadWholeFile(path, &size);
+  if (!data) { snprintf(err, errsz, "cannot read file"); return false; }
+  bool ok = false;
+  if (size < 12 || memcmp(data, "RIFF", 4) || memcmp(data + 8, "WAVE", 4)) {
+    snprintf(err, errsz, "not a RIFF/WAVE file");
+    goto done;
+  }
+  int channels = 0, rate = 0, bits = 0, format = 0;
+  const uint8_t *pcm = NULL;
+  uint32_t pcm_size = 0;
+  for (size_t off = 12; off + 8 <= size;) {
+    const uint32_t len = Le32(data + off + 4);
+    const uint8_t *body = data + off + 8;
+    if (off + 8 + len > size) break;
+    if (!memcmp(data + off, "fmt ", 4) && len >= 16) {
+      format = body[0] | body[1] << 8;
+      channels = body[2] | body[3] << 8;
+      rate = (int)Le32(body + 4);
+      bits = body[14] | body[15] << 8;
+    } else if (!memcmp(data + off, "data", 4)) {
+      pcm = body;
+      pcm_size = len;
+    }
+    off += 8 + len + (len & 1);
+  }
+  if (format != 1 || (bits != 8 && bits != 16) || channels < 1 ||
+      channels > 2 || rate < 4000 || rate > 192000 || !pcm) {
+    snprintf(err, errsz, "only PCM 8/16-bit mono/stereo WAV is supported");
+    goto done;
+  }
+  const int frame_bytes = channels * bits / 8;
+  const int frames = (int)(pcm_size / (uint32_t)frame_bytes);
+  if (frames > rate * kMaxSoundSeconds * 10) {
+    snprintf(err, errsz, "file too long");
+    goto done;
+  }
+  out->pcm = malloc((size_t)frames * 2 * sizeof(int16_t));
+  out->frames = frames;
+  out->rate = rate;
+  for (int i = 0; i < frames; i++)
+    for (int c = 0; c < 2; c++) {
+      const int src = channels == 2 ? c : 0;
+      const uint8_t *p = pcm + (size_t)i * frame_bytes + src * (bits / 8);
+      out->pcm[i * 2 + c] = bits == 16 ? (int16_t)(p[0] | p[1] << 8)
+                                       : (int16_t)((p[0] - 128) << 8);
+    }
+  ok = true;
+done:
+  free(data);
+  return ok;
+}
+
+static bool LoadSoundFile(const char *path, ModSound *out, char *err,
+                          size_t errsz) {
+  memset(out, 0, sizeof *out);
+  if (EndsWith(path, ".wav")) return LoadWav(path, out, err, errsz);
+  if (!EndsWith(path, ".ogg")) {
+    snprintf(err, errsz, "use .wav or .ogg");
+    return false;
+  }
+  int channels = 0, rate = 0;
+  short *pcm = NULL;
+  const int frames = stb_vorbis_decode_filename(path, &channels, &rate, &pcm);
+  if (frames <= 0 || !pcm) {
+    snprintf(err, errsz, "cannot decode OGG");
+    return false;
+  }
+  if (frames > rate * kMaxSoundSeconds) {
+    free(pcm);
+    snprintf(err, errsz, "sounds are limited to %d seconds; use audio.load_music",
+             kMaxSoundSeconds);
+    return false;
+  }
+  out->pcm = malloc((size_t)frames * 2 * sizeof(int16_t));
+  out->frames = frames;
+  out->rate = rate;
+  for (int i = 0; i < frames; i++)
+    for (int c = 0; c < 2; c++)
+      out->pcm[i * 2 + c] = pcm[i * channels + (channels == 2 ? c : 0)];
+  free(pcm);
+  return true;
+}
+
+static void AudioReleaseMod(Mod *m) {
+  for (int v = 0; v < kMaxVoices; v++)
+    if (s_voices[v].mod == m) s_voices[v].active = false, s_voices[v].mod = NULL;
+  for (int i = 0; i < m->sound_count; i++) {
+    free(m->sounds[i]->pcm);
+    free(m->sounds[i]);
+  }
+  m->sound_count = 0;
+  for (int i = 0; i < m->music_count; i++) {
+    ModMusic *mu = m->music[i];
+    if (mu->vorbis) stb_vorbis_close(mu->vorbis);
+    free(mu->wav.pcm);
+    free(mu);
+  }
+  m->music_count = 0;
+}
+
+static void PanVolume(float volume, float pan, float *l, float *r) {
+  if (pan < -1) pan = -1;
+  if (pan > 1) pan = 1;
+  *l = volume * (pan > 0 ? 1 - pan : 1);
+  *r = volume * (pan < 0 ? 1 + pan : 1);
+}
+
+static int L_LoadSound(lua_State *L) {
+  Mod *m = ModOf(L);
+  const char *name = luaL_checkstring(L, 1);
+  if (strstr(name, "..")) return luaL_error(L, "paths stay inside the mod folder");
+  if (m->sound_count >= 64) return luaL_error(L, "too many sounds");
+  char path[1400], err[160];
+  snprintf(path, sizeof path, "%s/%s", m->dir, name);
+  ModSound *snd = calloc(1, sizeof *snd);
+  if (!LoadSoundFile(path, snd, err, sizeof err)) {
+    free(snd);
+    return luaL_error(L, "cannot load sound '%s': %s", name, err);
+  }
+  m->sounds[m->sound_count++] = snd;
+  lua_pushinteger(L, m->sound_count);
+  return 1;
+}
+
+static int L_PlaySound(lua_State *L) {
+  Mod *m = ModOf(L);
+  const lua_Integer h = luaL_checkinteger(L, 1);
+  luaL_argcheck(L, h >= 1 && h <= m->sound_count, 1, "not a sound handle");
+  const float volume = (float)luaL_optnumber(L, 2, 1.0);
+  const float pan = (float)luaL_optnumber(L, 3, 0.0);
+  const float pitch = (float)luaL_optnumber(L, 4, 1.0);
+  luaL_argcheck(L, pitch > 0.05f && pitch < 8.0f, 4, "pitch 0.05..8");
+  int slot = -1;
+  for (int v = 0; v < kMaxVoices && slot < 0; v++)
+    if (!s_voices[v].active) slot = v;
+  if (slot < 0) slot = (int)(s_next_voice_id % kMaxVoices); /* steal */
+  ModSound *snd = m->sounds[h - 1];
+  s_voices[slot].active = true;
+  s_voices[slot].mod = m;
+  s_voices[slot].sound = snd;
+  s_voices[slot].pos = 0;
+  s_voices[slot].step = pitch; /* rate ratio applied at mix time */
+  PanVolume(volume, pan, &s_voices[slot].left, &s_voices[slot].right);
+  s_voices[slot].id = s_next_voice_id++;
+  lua_pushinteger(L, s_voices[slot].id);
+  return 1;
+}
+
+static int L_StopSound(lua_State *L) {
+  const lua_Integer id = luaL_checkinteger(L, 1);
+  for (int v = 0; v < kMaxVoices; v++)
+    if (s_voices[v].active && s_voices[v].id == (uint32_t)id &&
+        s_voices[v].mod == ModOf(L))
+      s_voices[v].active = false;
+  return 0;
+}
+
+static int L_LoadMusic(lua_State *L) {
+  Mod *m = ModOf(L);
+  const char *name = luaL_checkstring(L, 1);
+  if (strstr(name, "..")) return luaL_error(L, "paths stay inside the mod folder");
+  if (m->music_count >= 8) return luaL_error(L, "too many music tracks");
+  char path[1400], err[160];
+  snprintf(path, sizeof path, "%s/%s", m->dir, name);
+  ModMusic *mu = calloc(1, sizeof *mu);
+  mu->volume = 1.0f;
+  if (EndsWith(path, ".ogg")) {
+    int error = 0;
+    mu->vorbis = stb_vorbis_open_filename(path, &error, NULL);
+    if (!mu->vorbis) {
+      free(mu);
+      return luaL_error(L, "cannot open music '%s' (vorbis error %d)", name, error);
+    }
+    mu->rate = (int)stb_vorbis_get_info(mu->vorbis).sample_rate;
+  } else if (EndsWith(path, ".wav")) {
+    if (!LoadWav(path, &mu->wav, err, sizeof err)) {
+      free(mu);
+      return luaL_error(L, "cannot load music '%s': %s", name, err);
+    }
+    mu->rate = mu->wav.rate;
+  } else {
+    free(mu);
+    return luaL_error(L, "music must be .ogg or .wav");
+  }
+  m->music[m->music_count++] = mu;
+  lua_pushinteger(L, m->music_count);
+  return 1;
+}
+
+static ModMusic *CheckMusic(lua_State *L, int idx) {
+  Mod *m = ModOf(L);
+  const lua_Integer h = luaL_checkinteger(L, idx);
+  luaL_argcheck(L, h >= 1 && h <= m->music_count, idx, "not a music handle");
+  return m->music[h - 1];
+}
+
+static void MusicRewind(ModMusic *mu) {
+  if (mu->vorbis) stb_vorbis_seek_start(mu->vorbis);
+  mu->buf_frames = mu->buf_pos = 0;
+  mu->frac = 0;
+}
+
+static int L_PlayMusic(lua_State *L) {
+  ModMusic *mu = CheckMusic(L, 1);
+  mu->volume = (float)luaL_optnumber(L, 2, 1.0);
+  mu->loop = lua_isnoneornil(L, 3) ? true : lua_toboolean(L, 3);
+  MusicRewind(mu);
+  mu->playing = true;
+  return 0;
+}
+static int L_StopMusic(lua_State *L) { CheckMusic(L, 1)->playing = false; return 0; }
+static int L_PauseMusic(lua_State *L) {
+  ModMusic *mu = CheckMusic(L, 1);
+  mu->playing = !lua_toboolean(L, 2) ? false : true;
+  return 0;
+}
+static int L_MusicVolume(lua_State *L) {
+  CheckMusic(L, 1)->volume = (float)luaL_checknumber(L, 2);
+  return 0;
+}
+static int L_MusicPlaying(lua_State *L) {
+  lua_pushboolean(L, CheckMusic(L, 1)->playing);
+  return 1;
+}
+static int L_GameVolume(lua_State *L) {
+  float v = (float)luaL_checknumber(L, 1);
+  ModOf(L)->game_volume = v < 0 ? 0 : v > 1 ? 1 : v;
+  return 0;
+}
+
+/* Next source frame of a music track (stereo), or false at its end. */
+static bool MusicFrame(ModMusic *mu, int *l, int *r) {
+  if (mu->vorbis) {
+    if (mu->buf_pos >= mu->buf_frames) {
+      mu->buf_frames = stb_vorbis_get_samples_short_interleaved(
+          mu->vorbis, 2, mu->buf, (int)(sizeof mu->buf / sizeof *mu->buf));
+      mu->buf_pos = 0;
+      if (mu->buf_frames <= 0) return false;
+    }
+    *l = mu->buf[mu->buf_pos * 2];
+    *r = mu->buf[mu->buf_pos * 2 + 1];
+    mu->buf_pos++;
+    return true;
+  }
+  if (mu->buf_pos >= mu->wav.frames) return false;
+  *l = mu->wav.pcm[mu->buf_pos * 2];
+  *r = mu->wav.pcm[mu->buf_pos * 2 + 1];
+  mu->buf_pos++;
+  return true;
+}
+
+static int16_t Clip16(int v) {
+  return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+}
+
+void Dkc1ModsMixAudio(int16_t *out, int frames, int channels, int rate) {
+  if (!s_initialized || channels != 2 || frames <= 0) return;
+  float game = 1.0f;
+  bool any = false;
+  for (int i = 0; i < s_mod_count; i++)
+    if (s_mods[i].L) {
+      any = true;
+      if (s_mods[i].game_volume < game) game = s_mods[i].game_volume;
+    }
+  if (!any) return;
+  if (game < 1.0f)
+    for (int i = 0; i < frames * 2; i++) out[i] = (int16_t)(out[i] * game);
+  for (int v = 0; v < kMaxVoices; v++) {
+    if (!s_voices[v].active) continue;
+    ModSound *snd = s_voices[v].sound;
+    const double step = s_voices[v].step * snd->rate / rate;
+    for (int i = 0; i < frames; i++) {
+      const int idx = (int)s_voices[v].pos;
+      if (idx + 1 >= snd->frames) { s_voices[v].active = false; break; }
+      const float t = (float)(s_voices[v].pos - idx);
+      const float sl = snd->pcm[idx * 2] * (1 - t) + snd->pcm[idx * 2 + 2] * t;
+      const float sr = snd->pcm[idx * 2 + 1] * (1 - t) + snd->pcm[idx * 2 + 3] * t;
+      out[i * 2] = Clip16(out[i * 2] + (int)(sl * s_voices[v].left));
+      out[i * 2 + 1] = Clip16(out[i * 2 + 1] + (int)(sr * s_voices[v].right));
+      s_voices[v].pos += step;
+    }
+  }
+  for (int m = 0; m < s_mod_count; m++) {
+    if (!s_mods[m].L) continue;
+    for (int t = 0; t < s_mods[m].music_count; t++) {
+      ModMusic *mu = s_mods[m].music[t];
+      if (!mu->playing) continue;
+      const double step = (double)mu->rate / rate;
+      static int cur_l, cur_r;
+      for (int i = 0; i < frames && mu->playing; i++) {
+        mu->frac += step;
+        while (mu->frac >= 1.0) {
+          mu->frac -= 1.0;
+          if (!MusicFrame(mu, &cur_l, &cur_r)) {
+            if (mu->loop) {
+              MusicRewind(mu);
+              if (!MusicFrame(mu, &cur_l, &cur_r)) { mu->playing = false; break; }
+            } else {
+              mu->playing = false;
+              break;
+            }
+          }
+        }
+        out[i * 2] = Clip16(out[i * 2] + (int)(cur_l * mu->volume));
+        out[i * 2 + 1] = Clip16(out[i * 2 + 1] + (int)(cur_r * mu->volume));
+      }
+    }
+  }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Keyboard and rumble (host supplied)                                      */
+
+static uint8_t s_keys[512], s_keys_prev[512];
+
+void Dkc1ModsSetKeyboard(const uint8_t *state, int count) {
+  memcpy(s_keys_prev, s_keys, sizeof s_keys);
+  memset(s_keys, 0, sizeof s_keys);
+  if (state) memcpy(s_keys, state, (size_t)(count < 512 ? count : 512));
+}
+
+static int CheckKey(lua_State *L) {
+  if (!s_config.key_scancode) return -1;
+  const int code = s_config.key_scancode(luaL_checkstring(L, 1));
+  if (code < 0 || code >= 512)
+    luaL_error(L, "unknown key name '%s'", lua_tostring(L, 1));
+  return code;
+}
+static int L_KeyDown(lua_State *L) {
+  const int k = CheckKey(L);
+  lua_pushboolean(L, k >= 0 && s_keys[k] && !ConsoleVisible() && !s_menu_open_flag());
+  return 1;
+}
+static int L_KeyPressed(lua_State *L) {
+  const int k = CheckKey(L);
+  lua_pushboolean(L, k >= 0 && s_keys[k] && !s_keys_prev[k] &&
+                         !ConsoleVisible() && !s_menu_open_flag());
+  return 1;
+}
+static int L_Rumble(lua_State *L) {
+  const float strength = (float)luaL_checknumber(L, 1);
+  const int frames = (int)luaL_optinteger(L, 2, 10);
+  if (s_config.rumble)
+    s_config.rumble(strength < 0 ? 0 : strength > 1 ? 1 : strength,
+                    frames * 1000 / 60);
+  return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Shared values between mods                                               */
+
+enum { kMaxShared = 256 };
+static struct {
+  char key[64];
+  int type; /* LUA_TNUMBER, LUA_TSTRING, LUA_TBOOLEAN */
+  lua_Number number;
+  lua_Integer integer;
+  bool is_integer;
+  char *string;
+  bool boolean;
+} s_shared[kMaxShared];
+static int s_shared_count;
+
+static int SharedFind(const char *key) {
+  for (int i = 0; i < s_shared_count; i++)
+    if (strcmp(s_shared[i].key, key) == 0) return i;
+  return -1;
+}
+
+static int L_SharedSet(lua_State *L) {
+  const char *key = luaL_checkstring(L, 1);
+  luaL_argcheck(L, strlen(key) < 64, 1, "key up to 63 characters");
+  const int type = lua_type(L, 2);
+  int i = SharedFind(key);
+  if (type == LUA_TNIL || type == LUA_TNONE) {
+    if (i >= 0) {
+      free(s_shared[i].string);
+      s_shared[i] = s_shared[--s_shared_count];
+    }
+    return 0;
+  }
+  luaL_argcheck(L, type == LUA_TNUMBER || type == LUA_TSTRING ||
+                   type == LUA_TBOOLEAN, 2, "number, string, boolean or nil");
+  if (i < 0) {
+    if (s_shared_count >= kMaxShared) return luaL_error(L, "shared table is full");
+    i = s_shared_count++;
+    memset(&s_shared[i], 0, sizeof s_shared[i]);
+    CopyString(s_shared[i].key, sizeof s_shared[i].key, key);
+  }
+  free(s_shared[i].string);
+  s_shared[i].string = NULL;
+  s_shared[i].type = type;
+  if (type == LUA_TNUMBER) {
+    s_shared[i].is_integer = lua_isinteger(L, 2);
+    s_shared[i].integer = lua_tointeger(L, 2);
+    s_shared[i].number = lua_tonumber(L, 2);
+  } else if (type == LUA_TSTRING) {
+    s_shared[i].string = strdup(lua_tostring(L, 2));
+  } else {
+    s_shared[i].boolean = lua_toboolean(L, 2);
+  }
+  return 0;
+}
+
+static int L_SharedGet(lua_State *L) {
+  const int i = SharedFind(luaL_checkstring(L, 1));
+  if (i < 0) lua_pushnil(L);
+  else if (s_shared[i].type == LUA_TNUMBER) {
+    if (s_shared[i].is_integer) lua_pushinteger(L, s_shared[i].integer);
+    else lua_pushnumber(L, s_shared[i].number);
+  } else if (s_shared[i].type == LUA_TSTRING) lua_pushstring(L, s_shared[i].string);
+  else lua_pushboolean(L, s_shared[i].boolean);
+  return 1;
+}
+
+static int L_ModEnabled(lua_State *L) {
+  const Mod *other = FindMod(luaL_checkstring(L, 1));
+  lua_pushboolean(L, other && other->L);
+  return 1;
+}
+
+/* ------------------------------------------------------------------------ */
+/* More drawing                                                              */
+
+static void DrawLine(int x0, int y0, int x1, int y1, uint32_t color) {
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+  int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+  int err = dx + dy;
+  for (int guard = 0; guard < 8192; guard++) {
+    BlendPixel(x0, y0, color);
+    if (x0 == x1 && y0 == y1) break;
+    const int e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+
+static int L_Line(lua_State *L) {
+  RequireCanvas(L);
+  DrawLine((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
+           (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4),
+           CheckColor(L, 5, 0xffffff));
+  return 0;
+}
+
+static int L_Circle(lua_State *L) {
+  RequireCanvas(L);
+  const int cx = (int)luaL_checkinteger(L, 1), cy = (int)luaL_checkinteger(L, 2);
+  const int r = (int)luaL_checkinteger(L, 3);
+  const uint32_t color = CheckColor(L, 4, 0xffffff);
+  const bool filled = lua_isnoneornil(L, 5) ? true : lua_toboolean(L, 5);
+  luaL_argcheck(L, r >= 0 && r <= 512, 3, "radius 0..512");
+  for (int y = -r; y <= r; y++)
+    for (int x = -r; x <= r; x++) {
+      const int d = x * x + y * y;
+      if (d > r * r) continue;
+      if (!filled && d < (r - 1) * (r - 1)) continue;
+      BlendPixel(cx + x, cy + y, color);
+    }
+  return 0;
+}
+
+/* hud.image_part(id, sx, sy, sw, sh, x, y, scale, flip, alpha) */
+static int L_ImagePart(lua_State *L) {
+  RequireCanvas(L);
+  const Image *img = CheckImage(L, 1);
+  const int sx = (int)luaL_checkinteger(L, 2), sy = (int)luaL_checkinteger(L, 3);
+  const int sw = (int)luaL_checkinteger(L, 4), sh = (int)luaL_checkinteger(L, 5);
+  const int x = (int)luaL_checkinteger(L, 6), y = (int)luaL_checkinteger(L, 7);
+  const int scale = (int)luaL_optinteger(L, 8, 1);
+  const bool flip = lua_toboolean(L, 9);
+  const int alpha = (int)luaL_optinteger(L, 10, 255);
+  luaL_argcheck(L, scale >= 1 && scale <= 8, 8, "scale 1..8");
+  for (int iy = 0; iy < sh; iy++)
+    for (int ix = 0; ix < sw; ix++) {
+      const int px = sx + (flip ? sw - 1 - ix : ix), py = sy + iy;
+      if (px < 0 || py < 0 || px >= img->w || py >= img->h) continue;
+      const uint32_t p = img->px[py * img->w + px];
+      const uint32_t a = (p >> 24) * (uint32_t)(alpha < 0 ? 0 : alpha > 255 ? 255 : alpha) / 255;
+      if (!a) continue;
+      FillRect(x + ix * scale, y + iy * scale, scale, scale,
+               ((255u - a) << 24) | (p & 0xffffff));
+    }
+  return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Command console (like sm64coopdx chat commands)                          */
+
+enum { kConsoleLines = 64, kConsoleWidth = 160, kConsoleHistory = 16 };
+static struct {
+  bool open;
+  char input[128];
+  char log[kConsoleLines][kConsoleWidth];
+  int log_head, log_count;
+  char history[kConsoleHistory][128];
+  int history_count, history_pos;
+} s_console;
+
+static bool ConsoleVisible(void) { return s_console.open; }
+
+/* /lua runs code in a scratch state with the full mod API (and the mod
+ * sandbox). "@id code" runs it inside that mod instead, to inspect it. */
+static Mod s_console_mod;
+static bool IsConsoleMod(const Mod *m) { return m == &s_console_mod; }
+
+static void ConsoleLua(const char *code) {
+  Mod *m = &s_console_mod;
+  if (code[0] == '@') {
+    char id[64];
+    size_t n = strcspn(code + 1, " ");
+    if (n >= sizeof id) n = sizeof id - 1;
+    memcpy(id, code + 1, n);
+    id[n] = 0;
+    m = FindMod(id);
+    if (!m || !m->L) {
+      ConsoleLog("El mod '%s' no está activo", id);
+      return;
+    }
+    code += 1 + n;
+    while (*code == ' ') code++;
+  } else if (!m->L) {
+    CopyString(m->id, sizeof m->id, "console");
+    CopyString(m->name, sizeof m->name, "Consola");
+    CopyString(m->dir, sizeof m->dir, s_config.user_dir ? s_config.user_dir : ".");
+    if (!ModCreateState(m)) return;
+  }
+  if (!*code) {
+    ConsoleLog("Uso: /lua <código>  o  /lua @mod <código>");
+    return;
+  }
+  lua_State *L = m->L;
+  const int top = lua_gettop(L);
+  char *expr = malloc(strlen(code) + 8);
+  sprintf(expr, "return %s", code);
+  int rc = luaL_loadbufferx(L, expr, strlen(expr), "=consola", "t");
+  free(expr);
+  if (rc != LUA_OK) {
+    lua_pop(L, 1);
+    rc = luaL_loadbufferx(L, code, strlen(code), "=consola", "t");
+  }
+  if (rc != LUA_OK) {
+    ConsoleLog("%s", lua_tostring(L, -1));
+    lua_settop(L, top);
+    return;
+  }
+  /* Not CallMod: a typo at the console must not stop the mod. */
+  m->budget_ticks = 0;
+  m->budget_limit = kLoadBudget;
+  if (lua_pcall(L, 0, LUA_MULTRET, 0) != LUA_OK) {
+    ConsoleLog("%s", lua_tostring(L, -1));
+    lua_settop(L, top);
+    return;
+  }
+  const int results = lua_gettop(L) - top;
+  if (results > 0) {
+    luaL_Buffer b;
+    luaL_buffinit(L, &b);
+    for (int i = 1; i <= results; i++) {
+      if (i > 1) luaL_addstring(&b, "  ");
+      luaL_tolstring(L, top + i, NULL);
+      luaL_addvalue(&b);
+    }
+    luaL_pushresult(&b);
+    ConsoleLog("= %s", lua_tostring(L, -1));
+  }
+  lua_settop(L, top);
+}
+
+/* Auto reload: the newest modification time of a mod's files. */
+static long long NewestTime(const char *path, int depth) {
+  struct stat st;
+  if (stat(path, &st) != 0) return 0;
+  long long newest = (long long)st.st_mtime;
+  if (!S_ISDIR(st.st_mode) || depth > 2) return newest;
+  ModDir *dir = ModDirOpen(path);
+  if (!dir) return newest;
+  const char *entry;
+  while ((entry = ModDirNext(dir)) != NULL) {
+    if (entry[0] == '.') continue;
+    char child[1400];
+    snprintf(child, sizeof child, "%s/%s", path, entry);
+    const long long t = NewestTime(child, depth + 1);
+    if (t > newest) newest = t;
+  }
+  ModDirClose(dir);
+  return newest;
+}
+
+static long long ModStamp(const Mod *m) {
+  return NewestTime(m->single_file ? m->main : m->dir, 0);
+}
+
+static void WatchMods(void) {
+  static int countdown;
+  if (!s_config.watch_files || --countdown > 0) return;
+  countdown = 60; /* about once a second */
+  for (int i = 0; i < s_mod_count; i++) {
+    Mod *m = &s_mods[i];
+    if (!m->enabled) continue;
+    const long long stamp = ModStamp(m);
+    if (!m->stamp) { m->stamp = stamp; continue; }
+    if (stamp == m->stamp) continue;
+    m->stamp = stamp;
+    fprintf(stderr, "[mods] %s changed on disk, reloading\n", m->id);
+    if (ModLoad(m)) {
+      for (int h = 0; m->L && h < m->hook_count[kHookModsLoaded]; h++) {
+        lua_rawgeti(m->L, LUA_REGISTRYINDEX, m->hooks[kHookModsLoaded][h]);
+        CallMod(m, 0, 0, kCallBudget);
+      }
+      char note[160];
+      snprintf(note, sizeof note, "Mod '%s' recargado", m->name);
+      Dkc1ModsNotify(note);
+    }
+  }
+}
+static bool s_menu_open_flag(void);
+
+static void ConsoleLog(const char *fmt, ...) {
+  char line[kConsoleWidth];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  for (char *t = line; *t; t++)
+    if (*t == '\t') *t = ' ';
+  /* One entry per text line. */
+  for (char *p = line; p && *p;) {
+    char *nl = strchr(p, '\n');
+    if (nl) *nl = 0;
+    CopyString(s_console.log[s_console.log_head], kConsoleWidth, p);
+    s_console.log_head = (s_console.log_head + 1) % kConsoleLines;
+    if (s_console.log_count < kConsoleLines) s_console.log_count++;
+    p = nl ? nl + 1 : NULL;
+  }
+}
+
+static int L_ChatCommand(lua_State *L) {
+  Mod *m = ModOf(L);
+  const char *name = luaL_checkstring(L, 1);
+  const char *desc = luaL_optstring(L, 2, "");
+  luaL_checktype(L, 3, LUA_TFUNCTION);
+  if (m->command_count >= 16) return luaL_error(L, "too many commands");
+  luaL_argcheck(L, *name && strlen(name) < 32 && !strchr(name, ' '), 1,
+                "a single word up to 31 characters");
+  lua_pushvalue(L, 3);
+  const int i = m->command_count++;
+  CopyString(m->commands[i].name, sizeof m->commands[i].name,
+             name[0] == '/' ? name + 1 : name);
+  CopyString(m->commands[i].description, sizeof m->commands[i].description, desc);
+  m->commands[i].ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  return 0;
+}
+
+static void ConsoleRun(const char *line) {
+  while (*line == ' ' || *line == '/') line++;
+  if (!*line) return;
+  char name[32];
+  size_t n = strcspn(line, " ");
+  if (n >= sizeof name) n = sizeof name - 1;
+  memcpy(name, line, n);
+  name[n] = 0;
+  const char *args = line + strcspn(line, " ");
+  while (*args == ' ') args++;
+  ConsoleLog("> /%s%s%s", name, *args ? " " : "", args);
+  if (strcmp(name, "help") == 0) {
+    ConsoleLog("/help /mods /reload /clear /lua <código>");
+    for (int i = 0; i < s_mod_count; i++)
+      for (int c = 0; s_mods[i].L && c < s_mods[i].command_count; c++)
+        ConsoleLog("/%s  %s", s_mods[i].commands[c].name,
+                   s_mods[i].commands[c].description);
+    return;
+  }
+  if (strcmp(name, "mods") == 0) {
+    for (int i = 0; i < s_mod_count; i++)
+      ConsoleLog("[%c] %s (%s)%s", s_mods[i].L ? 'x' : ' ', s_mods[i].name,
+                 s_mods[i].id, s_mods[i].errored ? " ERROR" : "");
+    return;
+  }
+  if (strcmp(name, "reload") == 0) { Dkc1ModsReload(); return; }
+  if (strcmp(name, "lua") == 0) { ConsoleLua(args); return; }
+  if (strcmp(name, "clear") == 0) { s_console.log_count = 0; return; }
+  for (int i = 0; i < s_mod_count; i++) {
+    Mod *m = &s_mods[i];
+    for (int c = 0; m->L && c < m->command_count; c++) {
+      if (strcmp(m->commands[c].name, name) != 0) continue;
+      lua_rawgeti(m->L, LUA_REGISTRYINDEX, m->commands[c].ref);
+      lua_pushstring(m->L, args);
+      if (CallMod(m, 1, 1, kCallBudget)) {
+        const bool handled = lua_isnil(m->L, -1) || lua_toboolean(m->L, -1);
+        lua_pop(m->L, 1);
+        if (!handled) ConsoleLog("Uso: /%s %s", name, m->commands[c].description);
+      }
+      return;
+    }
+  }
+  ConsoleLog("Comando desconocido: /%s  (prueba /help)", name);
+}
+
+bool Dkc1ModConsoleIsOpen(void) { return s_console.open; }
+void Dkc1ModConsoleOpen(void) {
+  if (!s_initialized) return;
+  s_console.open = true;
+  s_console.input[0] = 0;
+  s_console.history_pos = s_console.history_count;
+}
+void Dkc1ModConsoleClose(void) { s_console.open = false; }
+
+void Dkc1ModConsoleText(const char *utf8) {
+  if (!s_console.open || !utf8) return;
+  const size_t n = strlen(s_console.input), add = strlen(utf8);
+  if (n + add < sizeof s_console.input) memcpy(s_console.input + n, utf8, add + 1);
+}
+
+void Dkc1ModConsoleKey(int key) {
+  if (!s_console.open) return;
+  char *in = s_console.input;
+  if (key == kDkc1ConsoleBackspace) {
+    size_t n = strlen(in);
+    while (n > 0 && (in[n - 1] & 0xc0) == 0x80) n--; /* UTF-8 continuation */
+    if (n > 0) n--;
+    in[n] = 0;
+  } else if (key == kDkc1ConsoleEscape) {
+    s_console.open = false;
+  } else if (key == kDkc1ConsoleEnter) {
+    if (in[0]) {
+      if (s_console.history_count == kConsoleHistory) {
+        memmove(s_console.history[0], s_console.history[1],
+                sizeof s_console.history[0] * (kConsoleHistory - 1));
+        s_console.history_count--;
+      }
+      CopyString(s_console.history[s_console.history_count++], 128, in);
+      char line[128];
+      CopyString(line, sizeof line, in);
+      in[0] = 0;
+      ConsoleRun(line);
+    }
+    s_console.history_pos = s_console.history_count;
+  } else if (key == kDkc1ConsoleUp && s_console.history_pos > 0) {
+    CopyString(in, 128, s_console.history[--s_console.history_pos]);
+  } else if (key == kDkc1ConsoleDown) {
+    if (s_console.history_pos < s_console.history_count - 1)
+      CopyString(in, 128, s_console.history[++s_console.history_pos]);
+    else { s_console.history_pos = s_console.history_count; in[0] = 0; }
+  }
+}
+
+static void DrawConsole(void) {
+  const int lines = 12;
+  const int h = lines * kDkc1ModFontHeight + 18;
+  const int y0 = s_canvas.h - h;
+  FillRect(0, y0, s_canvas.w, h, 0x40080810u);
+  FillRect(0, y0, s_canvas.w, 1, kMenuHi);
+  const int shown = s_console.log_count < lines ? s_console.log_count : lines;
+  const int max_chars = (s_canvas.w - 8) / kDkc1ModFontWidth;
+  for (int i = 0; i < shown; i++) {
+    const int idx = (s_console.log_head - shown + i + kConsoleLines) % kConsoleLines;
+    char line[kConsoleWidth];
+    CopyString(line, sizeof line, s_console.log[idx]);
+    if ((int)strlen(line) > max_chars) line[max_chars] = 0;
+    DrawText(line, 4, y0 + 3 + i * kDkc1ModFontHeight,
+             line[0] == '>' ? kMenuHi : kMenuText, 1);
+  }
+  char prompt[160];
+  const bool blink = (snes_frame_counter / 20) & 1;
+  snprintf(prompt, sizeof prompt, "/%s%s", s_console.input, blink ? "_" : "");
+  const int len = (int)strlen(prompt);
+  DrawText(len > max_chars ? prompt + (len - max_chars) : prompt, 4,
+           s_canvas.h - kDkc1ModFontHeight - 3, 0xffffff, 1);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Incompatible tags                                                         */
+
+static bool TagsOverlap(const char *a, const char *b) {
+  char buf[128];
+  CopyString(buf, sizeof buf, a);
+  for (char *t = strtok(buf, " ,"); t; t = strtok(NULL, " ,")) {
+    const size_t n = strlen(t);
+    for (const char *p = b; *p;) {
+      while (*p == ' ' || *p == ',') p++;
+      const size_t m = strcspn(p, " ,");
+      if (m == n && strncmp(p, t, n) == 0) return true;
+      p += m;
+    }
+  }
+  return false;
+}
+
+static bool IncompatibleWithEnabled(const Mod *m, char *other, size_t size) {
+  if (!m->incompatible[0]) return false;
+  for (int i = 0; i < s_mod_count; i++) {
+    const Mod *o = &s_mods[i];
+    if (o == m || !o->enabled || !o->incompatible[0]) continue;
+    if (TagsOverlap(m->incompatible, o->incompatible)) {
+      CopyString(other, size, o->name);
+      return true;
+    }
+  }
+  return false;
+}
+
+/* ------------------------------------------------------------------------ */
+
+static void ConsoleShutdown(void) { ModUnload(&s_console_mod); }
+
+static void RegisterExtraApi(lua_State *L) {
+  static const luaL_Reg kAudio[] = {
+    {"load_sound", L_LoadSound},   {"play", L_PlaySound},
+    {"stop", L_StopSound},         {"load_music", L_LoadMusic},
+    {"play_music", L_PlayMusic},   {"stop_music", L_StopMusic},
+    {"resume_music", L_PauseMusic}, {"music_volume", L_MusicVolume},
+    {"music_playing", L_MusicPlaying}, {"game_volume", L_GameVolume},
+    {NULL, NULL}};
+  SetFuncs(L, "audio", kAudio);
+  lua_getglobal(L, "input");
+  static const luaL_Reg kInputExtra[] = {
+    {"key_down", L_KeyDown}, {"key_pressed", L_KeyPressed},
+    {"rumble", L_Rumble}, {NULL, NULL}};
+  luaL_setfuncs(L, kInputExtra, 0);
+  lua_pop(L, 1);
+  lua_getglobal(L, "hud");
+  static const luaL_Reg kHudExtra[] = {
+    {"line", L_Line}, {"circle", L_Circle}, {"image_part", L_ImagePart},
+    {NULL, NULL}};
+  luaL_setfuncs(L, kHudExtra, 0);
+  lua_pop(L, 1);
+  static const luaL_Reg kGlobals[] = {
+    {"hook_chat_command", L_ChatCommand},
+    {"shared_set", L_SharedSet},
+    {"shared_get", L_SharedGet},
+    {"mod_enabled", L_ModEnabled},
+    {NULL, NULL}};
+  SetFuncs(L, NULL, kGlobals);
+}
+
+#endif /* DKC1_HAVE_LUA */

@@ -129,6 +129,59 @@ endif()
 target_link_libraries(dkc1_snesrecomp_headless PRIVATE
     ${SNESRECOMP_RUNNER_LIBRARIES})
 
+# Lua mods (docs/LUA_MODS.md). Lua 5.5.1 is bundled in third_party/lua and
+# built as a static library on every platform; DKC1_USE_SYSTEM_LUA links the
+# system Lua 5.4/5.5 through pkg-config instead. With DKC1_LUA_MODS=OFF the
+# hosts build with no-op stubs.
+option(DKC1_LUA_MODS "Build the Lua mod system" ON)
+option(DKC1_USE_SYSTEM_LUA "Use the system Lua (pkg-config) instead of third_party/lua" OFF)
+if(DKC1_LUA_MODS)
+    if(DKC1_USE_SYSTEM_LUA)
+        find_package(PkgConfig REQUIRED)
+        pkg_search_module(DKC1_LUA REQUIRED IMPORTED_TARGET lua lua5.5 lua5.4 lua55 lua54)
+        set(DKC1_LUA_LIBRARY PkgConfig::DKC1_LUA)
+        message(STATUS "DKC1 Lua mods: system Lua ${DKC1_LUA_VERSION}")
+    else()
+        file(GLOB DKC1_LUA_SOURCES CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua/src/*.c")
+        add_library(dkc1_lua STATIC ${DKC1_LUA_SOURCES})
+        target_include_directories(dkc1_lua PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua/src)
+        if(UNIX)
+            target_compile_definitions(dkc1_lua PRIVATE LUA_USE_POSIX)
+            target_link_libraries(dkc1_lua PUBLIC m)
+        endif()
+        if(MSVC)
+            target_compile_options(dkc1_lua PRIVATE /W0)
+            target_compile_definitions(dkc1_lua PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endif()
+        set(DKC1_LUA_LIBRARY dkc1_lua)
+        message(STATUS "DKC1 Lua mods: bundled Lua 5.5.1")
+    endif()
+endif()
+function(dkc1_enable_lua_mods target)
+    if(DKC1_LUA_MODS)
+        target_sources(${target} PRIVATE runner/dkc1_mods.c runner/dkc1_mods_vorbis.c)
+        target_include_directories(${target} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
+        target_compile_definitions(${target} PRIVATE DKC1_HAVE_LUA=1)
+        target_link_libraries(${target} PRIVATE ${DKC1_LUA_LIBRARY})
+    endif()
+endfunction()
+# Desktop hosts: the example mods go where SDL_GetBasePath() points (next to
+# the executable, or Contents/Resources in the macOS bundle), disabled until
+# picked in the Mods menu.
+function(dkc1_bundle_mods target destination)
+    dkc1_enable_lua_mods(${target})
+    if(DKC1_LUA_MODS)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                ${CMAKE_CURRENT_SOURCE_DIR}/mods ${destination}/mods
+            VERBATIM)
+    endif()
+endfunction()
+dkc1_enable_lua_mods(dkc1_snesrecomp_headless)
+
 if(APPLE)
     enable_language(OBJC)
     add_executable(test_macos_graphics tests/test_macos_graphics.m
@@ -189,6 +242,7 @@ if(APPLE)
         "-framework QuartzCore"
         "-framework UniformTypeIdentifiers")
     snesrecomp_target_sdl(dkc1_macos)
+    dkc1_bundle_mods(dkc1_macos $<TARGET_BUNDLE_CONTENT_DIR:dkc1_macos>/Resources)
     set_target_properties(dkc1_macos PROPERTIES
         OUTPUT_NAME "DKC1Recomp"
         MACOSX_BUNDLE_BUNDLE_NAME "DKC1Recomp"
@@ -252,6 +306,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         ${SNESRECOMP_RUNNER_LIBRARIES} Threads::Threads m OpenGL::GL)
     snesrecomp_target_sdl(dkc1_linux)
     set_target_properties(dkc1_linux PROPERTIES OUTPUT_NAME DKC1Recomp)
+    dkc1_bundle_mods(dkc1_linux $<TARGET_FILE_DIR:dkc1_linux>)
 endif()
 
 if(WIN32)
@@ -273,6 +328,7 @@ if(WIN32)
     target_link_libraries(dkc1_windows PRIVATE ${SNESRECOMP_RUNNER_LIBRARIES}
         SDL2::SDL2 miniz opengl32 dwmapi comctl32 comdlg32 shell32 ole32 uuid gdi32)
     set_target_properties(dkc1_windows PROPERTIES OUTPUT_NAME DKC1Recomp WIN32_EXECUTABLE TRUE)
+    dkc1_bundle_mods(dkc1_windows $<TARGET_FILE_DIR:dkc1_windows>)
     target_link_options(dkc1_windows PRIVATE /ENTRY:mainCRTStartup)
     add_custom_command(TARGET dkc1_windows POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2>
@@ -298,6 +354,7 @@ if(WIN32)
         set_target_properties(dkc1_windows_dixie PROPERTIES
             OUTPUT_NAME dkc1_dixie_desktop WIN32_EXECUTABLE TRUE)
         target_link_options(dkc1_windows_dixie PRIVATE /ENTRY:mainCRTStartup)
+        dkc1_bundle_mods(dkc1_windows_dixie $<TARGET_FILE_DIR:dkc1_windows_dixie>)
         add_custom_command(TARGET dkc1_windows_dixie POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL2::SDL2>
                 $<TARGET_FILE_DIR:dkc1_windows_dixie>)

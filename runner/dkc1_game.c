@@ -2523,6 +2523,79 @@ static int Dkc1EstimateParallaxBias(int line, int layer, int bias) {
   return (int)(scaled < 0.0f ? scaled - 0.5f : scaled + 0.5f);
 }
 
+/* Ambient side bars for centered fixed screens: average the 48 columns next
+ * to each edge of the authentic picture into 8x8 cells, blur them, and
+ * stretch them outward, darkening with distance. Nothing from the picture
+ * is legible (no mirrored signs), only its colours continue. */
+static void Dkc1FillPillarbox(void) {
+  enum { kCell = 8, kCols = 6, kRows = kDkc1VideoHeight / kCell };
+  const int extra = Dkc1VideoExtra();
+  if (extra <= 0 || !g_ppu->renderBuffer) return;
+  uint8_t *const buf = g_ppu->renderBuffer;
+  const size_t pitch = g_ppu->renderPitch;
+  static float grid[kRows][kCols][3], tmp[kRows][kCols][3];
+  for (int side = 0; side < 2; side++) {
+    for (int r = 0; r < kRows; r++)
+      for (int c = 0; c < kCols; c++) {
+        const int x0 = side == 0 ? extra + c * kCell
+                                 : extra + kDkc1VideoNativeWidth - (c + 1) * kCell;
+        float sum[3] = {0, 0, 0};
+        for (int y = r * kCell; y < (r + 1) * kCell; y++) {
+          const uint32_t *row = (const uint32_t *)(buf + (size_t)y * pitch);
+          for (int x = x0; x < x0 + kCell; x++) {
+            const uint32_t p = row[x];
+            sum[0] += (float)((p >> 16) & 255);
+            sum[1] += (float)((p >> 8) & 255);
+            sum[2] += (float)(p & 255);
+          }
+        }
+        for (int k = 0; k < 3; k++) grid[r][c][k] = sum[k] / (kCell * kCell);
+      }
+    for (int pass = 0; pass < 3; pass++) {
+      for (int r = 0; r < kRows; r++)
+        for (int c = 0; c < kCols; c++)
+          for (int k = 0; k < 3; k++) {
+            float s = 0;
+            int n = 0;
+            for (int dr = -1; dr <= 1; dr++)
+              for (int dc = -1; dc <= 1; dc++) {
+                const int rr = r + dr, cc = c + dc;
+                if (rr < 0 || rr >= kRows || cc < 0 || cc >= kCols) continue;
+                s += grid[rr][cc][k];
+                n++;
+              }
+            tmp[r][c][k] = s / (float)n;
+          }
+      memcpy(grid, tmp, sizeof grid);
+    }
+    for (int y = 0; y < kDkc1VideoHeight; y++) {
+      float fy = ((float)y + 0.5f) / kCell - 0.5f;
+      if (fy < 0) fy = 0;
+      if (fy > kRows - 1) fy = kRows - 1;
+      const int r0 = (int)fy, r1 = r0 + 1 < kRows ? r0 + 1 : r0;
+      const float ty = fy - (float)r0;
+      uint32_t *row = (uint32_t *)(buf + (size_t)y * pitch);
+      for (int d = 1; d <= extra; d++) {
+        const float u = (float)d / (float)extra;
+        const float fc = u * (kCols - 1);
+        const int c0 = (int)fc, c1 = c0 + 1 < kCols ? c0 + 1 : c0;
+        const float tx = fc - (float)c0;
+        const float shade = 0.78f - 0.43f * u;
+        uint32_t out = 0;
+        for (int k = 0; k < 3; k++) {
+          const float top = grid[r0][c0][k] * (1 - tx) + grid[r0][c1][k] * tx;
+          const float bot = grid[r1][c0][k] * (1 - tx) + grid[r1][c1][k] * tx;
+          float v = (top * (1 - ty) + bot * ty) * shade;
+          if (v > 255) v = 255;
+          out |= (uint32_t)v << (16 - 8 * k);
+        }
+        const int x = side == 0 ? extra - d : extra + kDkc1VideoNativeWidth - 1 + d;
+        row[x] = (row[x] & 0xff000000u) | out;
+      }
+    }
+  }
+}
+
 void Dkc1DrawPpuFrame(void) {
   /* Aspect changes are presentation-only, but retained shadow coordinates
    * are sized around the active side extent. A 16:9 <-> 16:10 switch must
@@ -2781,6 +2854,10 @@ void Dkc1DrawPpuFrame(void) {
       if (right_bytes) memset(row + right_offset, 0, right_bytes);
     }
   }
+
+  if (trace.centered_fallback &&
+      Dkc1VideoPillarboxFill() == kDkc1PillarboxBlur)
+    Dkc1FillPillarbox();
 
   Dkc1BabyKongDrawFrame(g_ppu);
 

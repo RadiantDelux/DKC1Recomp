@@ -16,6 +16,7 @@
 #include "dkc1_msu1.h"
 #include "dkc1_script.h"
 #include "dkc1_video.h"
+#include "dkc1_mods.h"
 #include "input_playback.h"
 #include "desktop_audio_rate.h"
 #include "desktop_rewind.h"
@@ -1464,6 +1465,14 @@ static uint32_t PollInput(void) {
   if (!(SDL_GetWindowFlags(s_window) & SDL_WINDOW_INPUT_FOCUS) ||
       (SDL_GetModState() & KMOD_GUI)) return 0;
   const uint8_t *keys = SDL_GetKeyboardState(NULL);
+  {
+    int count = 0;
+    const uint8_t *all = SDL_GetKeyboardState(&count);
+    Dkc1ModsSetKeyboard(all, count);
+  }
+  /* Typing in the mod console must not move the Kong. */
+  static const uint8_t kNoKeys[SDL_NUM_SCANCODES];
+  if (Dkc1ModConsoleIsOpen()) keys = kNoKeys;
   Dkc1GamepadState pads[2] = {0};
   const uint32_t button_masks[] = {
     kDkc1GamepadA, kDkc1GamepadB, kDkc1GamepadX, kDkc1GamepadY,
@@ -1620,6 +1629,8 @@ static void PumpAudio(void) {
     frames = kAudioScratchFrames;
   RtlRenderAudio(s_audio_scratch, frames, kAudioChannels);
   Dkc1Msu1Mix(s_msu1, s_audio_scratch, frames, kAudioChannels, kAudioRate);
+  if (!s_paused && !Dkc1ModMenuIsOpen())
+    Dkc1ModsMixAudio(s_audio_scratch, frames, kAudioChannels, kAudioRate);
   /* Always consume the canonical audio, including muted assist frames. */
   if (s_fast_forward || s_paused) return;
   if (queued_frames >= kAudioMaximumQueuedFrames) {
@@ -1735,9 +1746,17 @@ static const char *StateSlotPath(void) {
   static const char *paths[]={"quicksave.state","slot2.state","slot3.state","slot4.state","slot5.state"};
   return paths[s_graphics.state_slot];
 }
+static void ModStatePath(char *out, size_t size) {
+  snprintf(out, size, "%s.mods", StateSlotPath());
+}
+
 static void QuickSave(void) {
-  if (RtlSaveSnapshot(StateSlotPath()))
+  if (RtlSaveSnapshot(StateSlotPath())) {
+    char mods[PATH_MAX];
+    ModStatePath(mods, sizeof mods);
+    if (!Dkc1ModsSaveState(mods)) remove(mods);
     snprintf(s_status, sizeof s_status, "saved %s",StateSlotPath());
+  }
   else
     snprintf(s_status, sizeof s_status, "quick save FAILED");
   s_reanchor_pacer = 1;
@@ -1757,6 +1776,11 @@ static void QuickLoad(void) {
                "loaded; recorder reanchor failed: %.160s", error);
     else
       snprintf(s_status, sizeof s_status, "loaded %s",StateSlotPath());
+    {
+      char mods[PATH_MAX];
+      ModStatePath(mods, sizeof mods);
+      Dkc1ModsLoadState(mods);
+    }
     Dkc1DrawPpuFrame();
     Present();
   }
@@ -1980,7 +2004,42 @@ unsigned Dkc1MacPauseMenuController(void) {
   return result;
 }
 
+/* Linux has no native pause menu: Esc, the controller Guide button and
+ * Start+Back open the in-game overlay menu (mods live there). The game is
+ * paused while it is open. */
+static void OpenFolder(const char *path) {
+  char url[1200];
+  snprintf(url, sizeof url, "file://%s", path);
+  if (SDL_OpenURL(url) != 0)
+    snprintf(s_status, sizeof s_status, "cannot open %s", path);
+}
+
+static void OpenOverlayMenu(void) {
+  if (Dkc1ModMenuIsOpen()) return;
+  Dkc1ModMenuOpen();
+  if (!Dkc1ModMenuIsOpen()) return; /* built without Lua mods */
+  StopControllerRumble();
+  if (s_audio_device) SDL_PauseAudioDevice(s_audio_device, 1);
+}
+
+static void OverlayMenuClosed(void) {
+  ResetAudioTimeline();
+  s_host_actions = s_previous_host_actions = 0;
+  s_input_release_gate = 1;
+  s_reanchor_pacer = 1;
+}
+
+static void OverlayMenuInput(int action) {
+  Dkc1ModMenuInput(action);
+  if (!Dkc1ModMenuIsOpen()) OverlayMenuClosed();
+}
+
 static void OpenPauseMenu(int graphics_page) {
+#if defined(__linux__)
+  (void)graphics_page;
+  OpenOverlayMenu();
+  return;
+#endif
   if (Dkc1MacPauseMenuIsOpen()) return;
   SDL_SysWMinfo window; SDL_VERSION(&window.version);
   if (!SDL_GetWindowWMInfo(s_window,&window)) return;
@@ -2024,11 +2083,79 @@ static void CycleDisplayFilter(void) {
            Dkc1CrtDisplayName(s_graphics.display));
 }
 
+static int ModKeyScancode(const char *name) {
+  const SDL_Scancode code = SDL_GetScancodeFromName(name);
+  return code == SDL_SCANCODE_UNKNOWN ? -1 : (int)code;
+}
+
+static void ModRumble(float strength, int milliseconds) {
+  if (!s_controller) return;
+  const Uint16 v = (Uint16)(strength * 0xffff);
+  (void)SDL_GameControllerRumble(s_controller, v, v, (Uint32)milliseconds);
+}
+
+/* The mod console (key left of 1, or F8 while not paused): typed text
+ * goes to /commands; everything else is held back from the game. */
+static void ToggleModConsole(void) {
+  if (Dkc1ModConsoleIsOpen()) {
+    Dkc1ModConsoleClose();
+    SDL_StopTextInput();
+  } else if (!Dkc1ModMenuIsOpen()) {
+    Dkc1ModConsoleOpen();
+    if (Dkc1ModConsoleIsOpen()) {
+      SDL_StartTextInput();
+      /* Drop the character typed by the key that opened the console. */
+      SDL_PumpEvents();
+      SDL_FlushEvent(SDL_TEXTINPUT);
+    }
+  }
+}
+
+static bool HandleConsoleKey(SDL_Scancode scancode, SDL_Keycode key) {
+  if (scancode == SDL_SCANCODE_GRAVE) {
+    ToggleModConsole();
+    return true;
+  }
+  if (!Dkc1ModConsoleIsOpen()) return false;
+  switch (key) {
+    case SDLK_RETURN: case SDLK_KP_ENTER:
+      Dkc1ModConsoleKey(kDkc1ConsoleEnter); break;
+    case SDLK_BACKSPACE: Dkc1ModConsoleKey(kDkc1ConsoleBackspace); break;
+    case SDLK_UP: Dkc1ModConsoleKey(kDkc1ConsoleUp); break;
+    case SDLK_DOWN: Dkc1ModConsoleKey(kDkc1ConsoleDown); break;
+    case SDLK_ESCAPE: ToggleModConsole(); break;
+    default: break;
+  }
+  return true;
+}
+
 static void HandleKey(SDL_Keycode key, SDL_Keymod mod) {
+  if (Dkc1ModMenuIsOpen()) {
+    switch (key) {
+      case SDLK_UP: OverlayMenuInput(kDkc1ModMenuUp); return;
+      case SDLK_DOWN: OverlayMenuInput(kDkc1ModMenuDown); return;
+      case SDLK_LEFT: OverlayMenuInput(kDkc1ModMenuLeft); return;
+      case SDLK_RIGHT: OverlayMenuInput(kDkc1ModMenuRight); return;
+      case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE:
+        OverlayMenuInput(kDkc1ModMenuAccept); return;
+      case SDLK_ESCAPE: case SDLK_BACKSPACE:
+        OverlayMenuInput(kDkc1ModMenuBack); return;
+      default: break;
+    }
+    if (key != SDLK_F5) return;
+  }
+  if (key == SDLK_F5) {
+    Dkc1ModsReload();
+    return;
+  }
   if ((mod & KMOD_GUI) && key == SDLK_q) {
     s_running = 0;
   } else if ((mod & KMOD_ALT) && key == SDLK_RETURN) {
     SetFullscreen(!s_fullscreen);
+  } else if (key == SDLK_ESCAPE && (mod & KMOD_SHIFT)) {
+    /* Windows and macOS keep their native pause menu on Esc; Shift+Esc
+     * opens the mods menu everywhere. */
+    OpenOverlayMenu();
   } else if (key == SDLK_ESCAPE) {
     if (s_fullscreen) {
       SetFullscreen(0);
@@ -2269,8 +2396,28 @@ static void PollEvents(void) {
         s_running = 0;
         break;
       case SDL_KEYDOWN:
+        if (HandleConsoleKey(event.key.keysym.scancode, event.key.keysym.sym))
+          break;
         if (!event.key.repeat)
           HandleKey(event.key.keysym.sym, event.key.keysym.mod);
+        break;
+      case SDL_TEXTINPUT:
+        Dkc1ModConsoleText(event.text.text);
+        break;
+      case SDL_CONTROLLERBUTTONDOWN:
+        if (Dkc1ModMenuIsOpen()) {
+          switch (event.cbutton.button) {
+            case SDL_CONTROLLER_BUTTON_DPAD_UP: OverlayMenuInput(kDkc1ModMenuUp); break;
+            case SDL_CONTROLLER_BUTTON_DPAD_DOWN: OverlayMenuInput(kDkc1ModMenuDown); break;
+            case SDL_CONTROLLER_BUTTON_DPAD_LEFT: OverlayMenuInput(kDkc1ModMenuLeft); break;
+            case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: OverlayMenuInput(kDkc1ModMenuRight); break;
+            case SDL_CONTROLLER_BUTTON_A: OverlayMenuInput(kDkc1ModMenuAccept); break;
+            case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_START:
+            case SDL_CONTROLLER_BUTTON_GUIDE:
+              OverlayMenuInput(kDkc1ModMenuBack); break;
+            default: break;
+          }
+        }
         break;
       case SDL_CONTROLLERDEVICEADDED:
         OpenFirstController();
@@ -2309,6 +2456,7 @@ static void PollEvents(void) {
 }
 
 static void Cleanup(uint8_t *rom) {
+  Dkc1ModsShutdown();
 #ifdef _WIN32
   Dkc1WindowsDetach();
   Dkc1WindowsGraphicsClose();
@@ -2496,6 +2644,13 @@ int main(int argc, char **argv) {
      * filter change) must not restore a stale saved policy mid-session. */
     s_graphics.edge = Dkc1VideoGetEdgePolicy();
   }
+  {
+    /* Desktop default: blurred ambient side bars on fixed screens. */
+    const char *fill = getenv("DKC1_PILLARBOX");
+    Dkc1VideoSetPillarboxFill(fill && strcmp(fill, "black") == 0
+                                  ? kDkc1PillarboxBlack
+                                  : kDkc1PillarboxBlur);
+  }
   Dkc1VideoSetRom(rom, rom_size);
   RtlRegisterGame(Dkc1GameInfo());
   if (!SnesInit(rom, (int)rom_size)) {
@@ -2510,6 +2665,40 @@ int main(int argc, char **argv) {
     free(rom);
     SDL_Quit();
     return 13;
+  }
+
+  {
+    /* Lua mods: <user dir>/mods first, then the examples bundled next to
+     * the executable. DKC1_MODS (comma-separated ids) overrides the saved
+     * enabled list for one run. */
+    static char user_dir[1024], user_mods[1100], bundled[1100];
+    const char *override_dir = getenv("DKC1_USER_DIR");
+    char *pref = override_dir && *override_dir
+                     ? SDL_strdup(override_dir)
+                     : SDL_GetPrefPath("Flat2VR", "DKC1Recomp");
+    snprintf(user_dir, sizeof user_dir, "%s", pref ? pref : ".");
+    SDL_free(pref);
+    size_t n = strlen(user_dir);
+    if (n > 1 && (user_dir[n - 1] == '/' || user_dir[n - 1] == '\\'))
+      user_dir[n - 1] = 0;
+    snprintf(user_mods, sizeof user_mods, "%s/mods", user_dir);
+    char *base = SDL_GetBasePath();
+    snprintf(bundled, sizeof bundled, "%smods", base ? base : "./");
+    SDL_free(base);
+    Dkc1ModsConfig mods = {0};
+    mods.mod_dirs[0] = user_mods;
+    mods.mod_dirs[1] = bundled;
+    mods.mod_dir_count = 2;
+    mods.user_dir = user_dir;
+    const char *enable = getenv("DKC1_MODS");
+    mods.enable_override = enable && *enable ? enable : NULL;
+    mods.rom = rom;
+    mods.rom_size = rom_size;
+    mods.open_folder = OpenFolder;
+    mods.key_scancode = ModKeyScancode;
+    mods.rumble = ModRumble;
+    mods.watch_files = true;
+    Dkc1ModsInit(&mods);
   }
 
   /* Baby Kong was removed from the Mods menu (Dixie Kong Country is the only
@@ -2698,6 +2887,15 @@ int main(int argc, char **argv) {
     work_profile.events = phase_end - phase_start;
     if (!s_running)
       break;
+    if (Dkc1ModMenuIsOpen()) {
+      /* The game waits while the overlay menu is open; keep presenting so
+       * the menu redraws. */
+      Dkc1ModsRedrawOverlay();
+      Present();
+      SDL_Delay(16);
+      s_reanchor_pacer = 1;
+      continue;
+    }
     if (s_paused && !s_step_once) {
       s_reanchor_pacer = 1;
       continue;
@@ -2751,12 +2949,14 @@ int main(int argc, char **argv) {
     uint32_t input = s_input_playback.count
         ? Dkc1InputPlaybackFrame(&s_input_playback, (size_t)s_host_frame)
         : live_input;
+    Dkc1ModsBeforeFrame(&input);
     Dkc1DebugRecordInput(input);
     phase_end = FramePacerNow();
     work_profile.input = phase_end - phase_start;
     phase_start = phase_end;
     Dkc1StompProbeCapture(&s_stomp_probe, g_ram);
     RtlRunFrame(input);
+    Dkc1ModsAfterFrame();
     if (Dkc1StompProbeAccepted(&s_stomp_probe, g_ram))
       PulseStompHaptic();
     ObserveMsu1MusicState();
@@ -2817,6 +3017,7 @@ int main(int argc, char **argv) {
     phase_end = FramePacerNow();
     work_profile.title = phase_end - phase_start;
     phase_start = phase_end;
+    Dkc1ModsDrawOverlay();
     /* Upload and encode while the target still has several milliseconds of
      * lead. Only the lightweight drawable submission remains after the final
      * display-link wait. */

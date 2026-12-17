@@ -347,6 +347,13 @@ int Dkc1VideoPresentationBias(void) {
   return g_ws_active ? s_presentation_bias : 0;
 }
 
+static int s_pillarbox_fill = kDkc1PillarboxBlack;
+void Dkc1VideoSetPillarboxFill(int fill) {
+  s_pillarbox_fill = fill == kDkc1PillarboxBlur ? kDkc1PillarboxBlur
+                                                : kDkc1PillarboxBlack;
+}
+int Dkc1VideoPillarboxFill(void) { return s_pillarbox_fill; }
+
 void Dkc1VideoSetEdgePolicy(Dkc1EdgePolicy policy) {
   s_edge_policy = (unsigned)policy < (unsigned)kDkc1EdgePolicyCount
                       ? policy : kDkc1EdgeGlide;
