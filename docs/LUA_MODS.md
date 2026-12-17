@@ -187,6 +187,47 @@ Un actor es una tabla `{slot, id, x, y, vx, vy, anim, pose, flags, state}`.
 Ids conocidos: 1 = Donkey, 2 = Diddy. Las coordenadas se anclan en los pies
 y **la Y crece hacia arriba**, así que `vy` positiva sube al actor.
 
+### Crear enemigos (**experimental**)
+
+| Función | Qué hace |
+|---|---|
+| `dkc.spawn(sprite, x, y [, inicializador])` | Crea un actor y devuelve su slot, o `nil, motivo` |
+| `dkc.spawnable()` | Lista `{id, name, initializer}` de todo lo que se puede crear |
+
+`sprite` es un nombre (`"Gnawty"`, `"klaptrap"`, sin distinguir mayúsculas)
+o un id. `x, y` van en las mismas coordenadas que `dkc.actor`; para que
+aparezca sobre el suelo, usa la `y` del jugador cuando está de pie.
+
+```lua
+local p = dkc.player()
+local slot, err = dkc.spawn("Kritter", p.x + 60, p.y)
+if not slot then print("no se pudo: " .. err) end
+```
+
+Cómo funciona: se ejecuta la misma secuencia que usa el juego para colocar
+los objetos del nivel (`BD:FA79`–`FABB`). Primero reserva un actor y una
+ranura de gráficos con `BD:F3F3`. Después ejecuta la plantilla del
+objeto (`B5:8052`). El actor se comporta como uno normal: camina, hace
+daño, se puede derrotar (y dispara `HOOK_ON_ENEMY_DEFEATED`) y el juego lo
+quita al quedar lejos de la cámara. Como los gráficos de los actores se
+suben a la VRAM en cada frame, puede aparecer cualquier enemigo en
+cualquier nivel con su paleta.
+
+Límites:
+
+- Solo dentro de un nivel, y solo con plantillas que usan las listas de
+  objetos de los niveles (`$BD:8000`). Para cada sprite se usa la más
+  común; el cuarto argumento elige otra de esas mismas.
+- El juego tiene 11 ranuras de gráficos de sprites; si están llenas,
+  `dkc.spawn` devuelve `nil, "no free actor slot"`.
+- No se recuerda en las listas del nivel: si se va de la cámara,
+  desaparece para siempre.
+- Comprobado en Jungle Hijinxs, en 4:3 y panorámico, con Gnawty,
+  Kritter, Klaptrap y Zinger: se ven, se mueven y hacen daño. En Gnawty y
+  Kritter también se comprobó que se derrotan al pisarlos y que desaparecen
+  fuera de cámara. Jefes, animales, barriles y objetos especiales no se han
+  probado y pueden no funcionar fuera de su sitio.
+
 ### `memory` — WRAM
 
 Direcciones: `0..0x1FFFF`, `$7E0000..$7FFFFF`, o la copia baja de
@@ -306,7 +347,7 @@ cargar el mod, la función recibe una vez el valor guardado.
 | `hud-info` | HUD con opciones (casilla y deslizadores) |
 | `level-timer` | Meta y muerte, guardado de récords, imagen PNG y botón de menú |
 | `stats` | Eventos de enemigos, animales y fichas; contador en pantalla y `/stats` |
-| `commands` | Comandos de consola (`/vidas`, `/bananas`, `/letras`, `/info`) |
+| `commands` | Comandos de consola (`/vidas`, `/bananas`, `/letras`, `/info`, `/enemigo`) |
 | `infinite-lives.lua` | Mod de un solo archivo que escribe en la memoria |
 | `moon-jump.lua` | Leer el mando y mover al jugador (`set_actor`) |
 | `night-mode` | Tintar la paleta con `ppu` |
@@ -349,7 +390,8 @@ DKC1_MODS=hud-info,level-timer DKC1_MODS_DIR=mods ./build/linux/dkc1_snesrecomp_
 - `state_save` y `state_load` de los scripts `.dks` también escriben y leen
   el archivo `.mods`.
 - `DKC1_MODS_CONSOLE="help;vidas 9"` ejecuta comandos de consola al
-  empezar y deja la consola abierta.
+  empezar y deja la consola abierta. Con `DKC1_MODS_CONSOLE_FRAME=N` los
+  ejecuta después del frame N (por ejemplo, ya dentro de un nivel).
 - Sin `DKC1_MODS`, el headless funciona exactamente igual que antes: los
   hashes de regresión no cambian.
 

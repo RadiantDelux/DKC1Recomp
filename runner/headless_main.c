@@ -93,6 +93,25 @@ static void TracePc(CpuState *cpu, uint32_t pc24) {
   }
 }
 
+static long s_console_frame;
+
+static void RunModConsole(void) {
+  const char *console = getenv("DKC1_MODS_CONSOLE");
+  if (!console || !*console) return;
+  Dkc1ModConsoleOpen();
+  char line[128];
+  for (const char *p = console; *p;) {
+    size_t n = strcspn(p, ";");
+    if (n >= sizeof line) n = sizeof line - 1;
+    memcpy(line, p, n);
+    line[n] = 0;
+    Dkc1ModConsoleText(line);
+    Dkc1ModConsoleKey(kDkc1ConsoleEnter);
+    p += strcspn(p, ";");
+    if (*p == ';') p++;
+  }
+}
+
 int main(int argc, char **argv) {
   /* Contain default-named tier2 discovery captures instead of littering
    * the working directory; explicit env settings are respected. */
@@ -216,22 +235,11 @@ int main(int argc, char **argv) {
         }
       }
       /* Test hook: DKC1_MODS_CONSOLE runs ';'-separated console commands
-       * and leaves the console open so captures show their output. */
-      const char *console = getenv("DKC1_MODS_CONSOLE");
-      if (console && *console) {
-        Dkc1ModConsoleOpen();
-        char line[128];
-        for (const char *p = console; *p;) {
-          size_t n = strcspn(p, ";");
-          if (n >= sizeof line) n = sizeof line - 1;
-          memcpy(line, p, n);
-          line[n] = 0;
-          Dkc1ModConsoleText(line);
-          Dkc1ModConsoleKey(kDkc1ConsoleEnter);
-          p += strcspn(p, ";");
-          if (*p == ';') p++;
-        }
-      }
+       * (after host frame DKC1_MODS_CONSOLE_FRAME, or now) and leaves the
+       * console open so captures show their output. */
+      const char *at = getenv("DKC1_MODS_CONSOLE_FRAME");
+      s_console_frame = at && *at ? atol(at) : 0;
+      if (s_console_frame <= 0) RunModConsole();
     }
   }
 
@@ -523,6 +531,7 @@ int main(int argc, char **argv) {
     Dkc1DebugRecordInput(_in);
     RtlRunFrame(_in);
     Dkc1ModsAfterFrame();
+    if (s_console_frame > 0 && frame + 1 == s_console_frame) RunModConsole();
     if (g_fail) {
       fprintf(stderr,
               "snesrecomp reported an off-rails runtime failure at host "

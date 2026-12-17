@@ -5,6 +5,7 @@
 #include "dkc1_mods.h"
 
 #include "dkc1_mod_font.h"
+#include "dkc1_spawn.h"
 #include "dkc1_video.h"
 
 #include "common_rtl.h"
@@ -1616,6 +1617,78 @@ static int L_SpriteName(lua_State *L) {
   return 1;
 }
 
+/* A sprite id from a number or a name ("gnawty", "Kritter"), or -1. */
+static int SpriteArg(lua_State *L, int arg) {
+  if (lua_type(L, arg) == LUA_TNUMBER) {
+    const lua_Integer id = luaL_checkinteger(L, arg);
+    return id >= 0 && id < (lua_Integer)(sizeof kSpriteNames / sizeof *kSpriteNames) ? (int)id : -1;
+  }
+  const char *name = luaL_checkstring(L, arg);
+  for (int id = 0; id < (int)(sizeof kSpriteNames / sizeof *kSpriteNames); id++) {
+    const char *known = kSpriteNames[id];
+    if (!known) continue;
+    size_t i = 0;
+    while (known[i] && name[i] && tolower((unsigned char)known[i]) == tolower((unsigned char)name[i])) i++;
+    if (!known[i] && !name[i]) return id;
+  }
+  return -1;
+}
+
+/* dkc.spawn(sprite, x, y [, initializer]) -> slot | nil, reason */
+static int L_Spawn(lua_State *L) {
+  const int sprite = SpriteArg(L, 1);
+  const lua_Integer x = luaL_checkinteger(L, 2), y = luaL_checkinteger(L, 3);
+  uint16_t init = 0;
+  if (!lua_isnoneornil(L, 4)) {
+    const lua_Integer v = luaL_checkinteger(L, 4);
+    init = v >= 0x8000 && v <= 0xffff ? (uint16_t)v : 0;
+    if (!init || Dkc1SpawnInitializerSprite(init) != sprite) {
+      lua_pushnil(L);
+      lua_pushstring(L, "unknown initializer for that sprite");
+      return 2;
+    }
+  } else if (sprite >= 0) {
+    init = Dkc1SpawnDefaultInitializer((unsigned)sprite);
+  }
+  const char *why = NULL;
+  if (sprite < 0) why = "unknown sprite";
+  else if (!init) why = "no level places that sprite";
+  else if (!s_session.active || !g_ram[0x00d5] || Read16(0x0032) != 0) why = "not in a level";
+  else if (x < 0 || x > 0xffff || y < -0x8000 || y > 0xffff) why = "position out of range";
+  if (!why) {
+    const int slot = Dkc1SpawnActor(init, (uint16_t)x, (uint16_t)y);
+    if (slot >= 0) {
+      lua_pushinteger(L, slot);
+      return 1;
+    }
+    why = "no free actor slot";
+  }
+  lua_pushnil(L);
+  lua_pushstring(L, why);
+  return 2;
+}
+
+/* dkc.spawnable() -> { {id=, name=, initializer=}, ... } */
+static int L_Spawnable(lua_State *L) {
+  uint8_t ids[0x79];
+  const int count = Dkc1SpawnSprites(ids, (int)sizeof ids);
+  lua_createtable(L, count, 0);
+  for (int i = 0; i < count; i++) {
+    lua_createtable(L, 0, 3);
+    lua_pushinteger(L, ids[i]);
+    lua_setfield(L, -2, "id");
+    const char *name = SpriteName(ids[i]);
+    if (name) {
+      lua_pushstring(L, name);
+      lua_setfield(L, -2, "name");
+    }
+    lua_pushinteger(L, Dkc1SpawnDefaultInitializer(ids[i]));
+    lua_setfield(L, -2, "initializer");
+    lua_rawseti(L, -2, i + 1);
+  }
+  return 1;
+}
+
 static int L_Riding(lua_State *L) {
   if (s_actors.valid && s_actors.riding) lua_pushinteger(L, s_actors.riding);
   else lua_pushnil(L);
@@ -1994,6 +2067,7 @@ static void RegisterApi(lua_State *L) {
     {"entrance_info", L_EntranceInfo}, {"level_name", L_LevelName},
     {"levels", L_Levels},     {"level_start", L_LevelStart},
     {"sprite_name", L_SpriteName}, {"riding", L_Riding},
+    {"spawn", L_Spawn},       {"spawnable", L_Spawnable},
     {"animal_tokens", L_AnimalTokens},
     {"in_level", L_InLevel},  {"game_mode", L_GameMode},
     {"actor", L_Actor},       {"actors", L_Actors},
