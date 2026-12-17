@@ -1,16 +1,16 @@
--- name: Mi mod
--- description: Describe aquí lo que hace tu mod.
--- author: Tu nombre
+-- name: My mod
+-- description: Describe what your mod does here.
+-- author: Your name
 -- version: 1.0
 --
--- Copia esta carpeta a la carpeta de mods con otro nombre (sin "_" delante),
--- edita este archivo y pulsa F5 en el juego para recargar. Referencia de la
--- API completa: docs/LUA_MODS.md.
+-- Copy this folder into the mods folder under another name (without the
+-- leading "_"), edit this file and press F5 in the game to reload. Full API
+-- reference: docs/LUA_MODS.md.
 
 hook_event(HOOK_ON_LEVEL_INIT, function(level)
-  print("Nivel empezado", level)
+  print("Level started", level)
 end)
 
 hook_event(HOOK_ON_HUD_RENDER, function()
-  hud.text("¡Hola!", 8, 8, 0xffffff, 1, 0x000000)
+  hud.text("Hello!", 8, 8, 0xffffff, 1, 0x000000)
 end)

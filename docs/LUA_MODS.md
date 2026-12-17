@@ -1,410 +1,398 @@
-# Mods en Lua
+# Lua mods
 
-DKC1Recomp carga mods escritos en Lua 5.4/5.5, con un estilo parecido a
-sm64coopdx: cada mod es un `main.lua` con una cabecera de comentarios.
-Engancha funciones a eventos del juego (`hook_event`), lee y escribe la
-memoria del juego, dibuja su propio HUD, guarda datos y añade opciones al
-menú de mods.
+DKC1Recomp loads mods written in Lua 5.4/5.5, in a style similar to
+sm64coopdx: each mod is a `main.lua` with a comment header. A mod hooks
+functions to game events (`hook_event`), reads and writes game memory,
+draws its own HUD, saves data and adds options to the mods menu.
 
-Estado: **Linux**. CMake activa los mods cuando `pkg-config` encuentra Lua
-(`lua`, `lua5.5` o `lua5.4`); si no lo encuentra, el juego se compila sin
-mods. Windows y macOS aún no los cargan.
+Status: Lua 5.5.1 is bundled and builds on Linux, Windows and macOS. Only
+Linux has been tested.
 
-## Instalar y activar mods
+## Installing and enabling mods
 
-- **Carpeta de mods del usuario:** `~/.local/share/Flat2VR/DKC1Recomp/mods/`
-  en Linux, `%APPDATA%\Flat2VR\DKC1Recomp\mods\` en Windows y
-  `~/Library/Application Support/Flat2VR/DKC1Recomp/mods/` en macOS (o
-  `$DKC1_USER_DIR/mods`). Se crea sola la primera vez.
-- **Plataformas:** Lua 5.5.1 va incluido en `third_party/lua` y se compila
-  en las tres plataformas, así que no hay que instalar nada. Solo Linux está
-  probado; Windows y macOS compilan el mismo código pero no se han probado.
-  `-DDKC1_USE_SYSTEM_LUA=ON` usa el Lua del sistema y `-DDKC1_LUA_MODS=OFF`
-  quita los mods.
-- **Mods de ejemplo:** se copian junto al ejecutable (`build/linux/mods/`;
-  en macOS, dentro de `Contents/Resources` de la app)
-  y aparecen desactivados en el menú. Si un mod del usuario tiene el mismo
-  id que un ejemplo, gana el del usuario.
-- **Formato:** una carpeta con `main.lua` (más otros `.lua`, imágenes…) o
-  un único archivo `.lua`. El id del mod es el nombre de la carpeta o del
-  archivo. Las carpetas que empiezan por `_` se ignoran (por ejemplo
-  `_template`).
-- **Menú:** en Linux, `Esc`, el botón Guide del mando o Start+Select abren
-  el menú (el juego se pausa). En Windows y macOS esas teclas siguen
-  abriendo el menú de pausa nativo; el menú de mods se abre con
-  `Mayús+Esc`, que también funciona en Linux.
-  - **Mods**: `A`/`Intro` activa o desactiva el mod al momento, y `→` abre
-    sus opciones.
-  - **Recargar mods** (o `F5` en cualquier momento) vuelve a leer los
-    archivos del disco, así puedes editar el mod con el juego abierto.
-  - **Abrir carpeta de mods** abre la carpeta en el gestor de archivos.
-- **Consola:** la tecla a la izquierda del 1 (`º` en teclado español, `` ` ``
-  en inglés) abre la consola de comandos, como el chat de sm64coopdx. Escribe
-  `/help` para ver los comandos; `↑`/`↓` recorren el historial y `Esc` la
-  cierra. Mientras está abierta, el teclado no mueve al Kong. Comandos
-  propios: `/help`, `/mods`, `/reload`, `/clear` y `/lua`.
-  - `/lua 1 + 2` o `/lua dkc.level_name()` ejecuta Lua con toda la API de
-    mods y muestra el resultado.
-  - `/lua @level-timer frames` ejecuta el código dentro de ese mod, para
-    mirar sus variables. Un error aquí solo se muestra: no detiene el mod.
-- **Recarga automática:** en el ejecutable de escritorio, al guardar un
-  archivo de un mod activo, ese mod se recarga solo en un segundo (también
-  si se había detenido por un error). Los errores muestran archivo y línea
-  en pantalla y en la consola.
-- La lista de mods activos se guarda en `mods_enabled.txt`, en la carpeta
-  del usuario. La variable `DKC1_MODS=id1,id2` la sustituye solo para esa
-  ejecución.
+- **User mods folder:** `~/.local/share/Flat2VR/DKC1Recomp/mods/` on
+  Linux, `%APPDATA%\Flat2VR\DKC1Recomp\mods\` on Windows and
+  `~/Library/Application Support/Flat2VR/DKC1Recomp/mods/` on macOS (or
+  `$DKC1_USER_DIR/mods`). It is created on first run.
+- **Platforms:** Lua 5.5.1 ships in `third_party/lua` and builds on all
+  three platforms, so there is nothing to install. Only Linux is tested;
+  Windows and macOS build the same code but are untested.
+  `-DDKC1_USE_SYSTEM_LUA=ON` uses the system Lua and `-DDKC1_LUA_MODS=OFF`
+  removes mods.
+- **Example mods:** copied next to the executable (`build/linux/mods/`; on
+  macOS, inside the app's `Contents/Resources`) and shown disabled in the
+  menu. A user mod with the same id as an example wins.
+- **Format:** a folder with `main.lua` (plus other `.lua` files, images…)
+  or a single `.lua` file. The mod id is the folder or file name. Folders
+  starting with `_` are ignored (for example `_template`).
+- **Menu:** on Linux, `Esc`, the controller's Guide button or Start+Select
+  open the menu (the game pauses). On Windows and macOS those keys still
+  open the native pause menu; the mods menu opens with `Shift+Esc`, which
+  also works on Linux.
+  - **Mods**: `A`/`Enter` enables or disables a mod at once, and `→` opens
+    its options.
+  - **Reload mods** (or `F5` at any time) rereads the files from disk, so
+    you can edit a mod with the game running.
+  - **Open mods folder** opens the folder in the file manager.
+- **Console:** the key left of 1 (`` ` `` on a US keyboard) opens the
+  command console, like sm64coopdx's chat. Type `/help` to list commands;
+  `↑`/`↓` browse the history and `Esc` closes it. While it is open, the
+  keyboard does not move the Kong. Built-in commands: `/help`, `/mods`,
+  `/reload`, `/clear` and `/lua`.
+  - `/lua 1 + 2` or `/lua dkc.level_name()` runs Lua with the full mod API
+    and shows the result.
+  - `/lua @level-timer frames` runs the code inside that mod, to look at
+    its variables. An error here is only shown: it does not stop the mod.
+- **Auto reload:** in the desktop executable, saving a file of an enabled
+  mod reloads that mod within a second (also if it had stopped on an
+  error). Errors show file and line on screen and in the console.
+- The list of enabled mods is saved in `mods_enabled.txt`, in the user
+  folder. `DKC1_MODS=id1,id2` overrides it for that run only.
 
-Cabecera (opcional, en las primeras líneas de `main.lua`):
+Header (optional, in the first lines of `main.lua`):
 
 ```lua
--- name: Mi mod
--- description: Lo que hace, se muestra en el menú.
--- author: Tu nombre
+-- name: My mod
+-- description: What it does, shown in the menu.
+-- author: Your name
 -- version: 1.0
--- incompatible: fisica
+-- incompatible: physics
 ```
 
-`incompatible` es una lista de etiquetas separadas por comas o espacios. Dos
-mods con una etiqueta en común no pueden estar activos a la vez: el menú
-avisa y no activa el segundo.
+`incompatible` is a list of tags separated by commas or spaces. Two mods
+sharing a tag cannot be enabled together: the menu warns and does not
+enable the second one.
 
-## Seguridad y errores
+## Safety and errors
 
-- Cada mod tiene su propio estado de Lua, así que un mod no rompe a otro.
-- Bibliotecas disponibles: `base`, `table`, `string`, `math`, `utf8`,
-  `coroutine` y una parte de `os` (`time`, `clock`, `date`, `difftime`).
-- No hay acceso a archivos ni a procesos: no existen `io`, `os.execute`,
-  `os.getenv`, `os.remove`, `dofile`, `loadfile` ni `string.dump`.
-- `load` solo acepta texto (no bytecode). `require` solo carga `.lua` de
-  la propia carpeta del mod.
-- **Límites:** 64 MiB de memoria por mod y un presupuesto de instrucciones
-  por llamada (~20 millones, unos 200 millones al cargar). Si se supera,
-  el mod se detiene en vez de colgar el juego.
-- **Si un mod da error:** se detiene, aparece un aviso en pantalla y el
-  menú lo marca en rojo con el mensaje. La traza completa sale por la
-  terminal (stderr). Corrige el archivo y pulsa F5.
+- Each mod has its own Lua state, so one mod cannot break another.
+- Available libraries: `base`, `table`, `string`, `math`, `utf8`,
+  `coroutine` and part of `os` (`time`, `clock`, `date`, `difftime`).
+- No file or process access: `io`, `os.execute`, `os.getenv`, `os.remove`,
+  `dofile`, `loadfile` and `string.dump` do not exist.
+- `load` only accepts text (no bytecode). `require` only loads `.lua`
+  files from the mod's own folder.
+- **Limits:** 64 MiB of memory per mod and an instruction budget per call
+  (~20 million, about 200 million while loading). Going over stops the mod
+  instead of hanging the game.
+- **When a mod fails:** it stops, a notice appears on screen and the menu
+  marks it red with the message. The full traceback goes to the terminal
+  (stderr). Fix the file and press F5.
 
-## Eventos
+## Events
 
-`hook_event(EVENTO, función)`. Puedes registrar varias funciones por evento.
-Los mods se ejecutan en orden alfabético de id.
+`hook_event(EVENT, function)`. You can register several functions per
+event. Mods run in alphabetical order of id.
 
-| Evento | Argumentos | Cuándo |
+| Event | Arguments | When |
 |---|---|---|
-| `HOOK_BEFORE_UPDATE` | `p1, p2` (botones) | Antes de cada frame del juego. Devuelve `p1, p2` para cambiar el mando |
-| `HOOK_UPDATE` | — | Después de cada frame del juego (60 por segundo) |
-| `HOOK_ON_HUD_RENDER` | — | Al dibujar la imagen: el único sitio donde funciona `hud.*` |
-| `HOOK_ON_LEVEL_INIT` | `nivel, inicio` | Al empezar a jugar un nivel (también al reaparecer tras morir). `inicio` es `"main"` desde el principio o `"checkpoint"` desde el barril de punto de control |
-| `HOOK_ON_LEVEL_COMPLETE` | `nivel` | Al terminar el nivel (cuando la pantalla empieza a fundirse tras la salida) |
-| `HOOK_ON_DEATH` | `nivel` | Al perder al último Kong en el nivel (antes de restar la vida) |
-| `HOOK_ON_LEVEL_EXIT` | `nivel, motivo` | Al salir del nivel; `motivo` es `LEVEL_EXIT_COMPLETE`, `LEVEL_EXIT_DEATH` o `LEVEL_EXIT_QUIT` (salir sin terminar, cargar un estado…) |
-| `HOOK_ON_AREA_CHANGE` | `nueva, anterior` | Se entra en otra zona del mismo nivel (por ejemplo, una sala de bonus) |
-| `HOOK_ON_LIVES_CHANGED` | `nuevas, anteriores` | Cambia el contador de vidas |
-| `HOOK_ON_ENEMY_DEFEATED` | `sprite, x, y` | Un enemigo pasa a su animación de derrota (pisado, rodado, atropellado…) |
-| `HOOK_ON_BOSS_HIT` | `sprite` | Un jefe recibe un golpe |
-| `HOOK_ON_CHECKPOINT` | `x` | Se rompe el barril de punto de control |
-| `HOOK_ON_ANIMAL_MOUNT` | `animal` | El Kong se monta en un animal (`ANIMAL_RAMBI`…) |
-| `HOOK_ON_ANIMAL_DISMOUNT` | `animal` | El Kong deja el animal (al recibir un golpe o salir del nivel) |
-| `HOOK_ON_ANIMAL_TOKEN` | `animal, cantidad` | Se recoge una ficha de animal |
-| `HOOK_ON_ACTOR_SPAWN` | `slot, sprite` | Aparece un actor en un hueco de la tabla |
-| `HOOK_ON_ACTOR_DESPAWN` | `slot, sprite` | Desaparece un actor |
-| `HOOK_ON_BANANA` | `total, diferencia` | Cambia el contador de plátanos |
-| `HOOK_ON_KONG_LETTER` | `máscara, nuevas` | Cambian las letras K-O-N-G (bits 0..3) |
-| `HOOK_ON_KONG_SWAP` | `nuevo, anterior` | Cambia el Kong que lleva el jugador |
-| `HOOK_ON_STATE_SAVE` | — | Al hacer un guardado rápido. Devuelve una cadena (hasta 256 KB) para guardarla con él |
-| `HOOK_ON_STATE_LOAD` | `datos` | Tras cargar un guardado rápido; `datos` es la cadena que devolviste al guardarlo, o `nil` |
-| `HOOK_ON_MODS_LOADED` | — | Tras cargar o recargar los mods |
+| `HOOK_BEFORE_UPDATE` | `p1, p2` (buttons) | Before each game frame. Return `p1, p2` to change the controller input |
+| `HOOK_UPDATE` | — | After each game frame (60 per second) |
+| `HOOK_ON_HUD_RENDER` | — | While drawing the image: the only place where `hud.*` works |
+| `HOOK_ON_LEVEL_INIT` | `level, start` | A level starts (also when respawning after a death). `start` is `"main"` from the beginning or `"checkpoint"` from the checkpoint barrel |
+| `HOOK_ON_LEVEL_COMPLETE` | `level` | The level is finished (when the screen starts fading after the exit) |
+| `HOOK_ON_DEATH` | `level` | The last Kong in the level is lost (before the life is taken) |
+| `HOOK_ON_LEVEL_EXIT` | `level, reason` | Leaving the level; `reason` is `LEVEL_EXIT_COMPLETE`, `LEVEL_EXIT_DEATH` or `LEVEL_EXIT_QUIT` (leaving unfinished, loading a state…) |
+| `HOOK_ON_AREA_CHANGE` | `new, old` | Entering another area of the same level (for example a bonus room) |
+| `HOOK_ON_LIVES_CHANGED` | `new, old` | The lives counter changes |
+| `HOOK_ON_ENEMY_DEFEATED` | `sprite, x, y` | An enemy switches to its defeat animation (stomped, rolled into, trampled…) |
+| `HOOK_ON_BOSS_HIT` | `sprite` | A boss takes a hit |
+| `HOOK_ON_CHECKPOINT` | `x` | The checkpoint barrel breaks |
+| `HOOK_ON_ANIMAL_MOUNT` | `animal` | The Kong mounts an animal buddy (`ANIMAL_RAMBI`…) |
+| `HOOK_ON_ANIMAL_DISMOUNT` | `animal` | The Kong leaves the animal buddy (hit, or leaving the level) |
+| `HOOK_ON_ANIMAL_TOKEN` | `animal, count` | An animal token is collected |
+| `HOOK_ON_ACTOR_SPAWN` | `slot, sprite` | An actor appears in a table slot |
+| `HOOK_ON_ACTOR_DESPAWN` | `slot, sprite` | An actor disappears |
+| `HOOK_ON_BANANA` | `total, delta` | The banana counter changes |
+| `HOOK_ON_KONG_LETTER` | `mask, new` | The K-O-N-G letters change (bits 0..3) |
+| `HOOK_ON_KONG_SWAP` | `new, old` | The Kong the player controls changes |
+| `HOOK_ON_STATE_SAVE` | — | On a quick save. Return a string (up to 256 KB) to store with it |
+| `HOOK_ON_STATE_LOAD` | `data` | After loading a quick save; `data` is the string you returned when saving, or `nil` |
+| `HOOK_ON_MODS_LOADED` | — | After loading or reloading the mods |
 
-Los eventos de juego se detectan comparando la memoria entre frames, sin
-tocar el código recompilado, y antes de que corra ningún mod (un mod de
-vidas infinitas no oculta las muertes a los demás).
+Game events are detected by comparing memory between frames, without
+touching the recompiled code, and before any mod runs (an infinite-lives
+mod does not hide deaths from the others).
 
-**Guardados rápidos.** Junto a cada guardado rápido se escribe un archivo
-`.mods` con el nivel en curso y los datos de `HOOK_ON_STATE_SAVE`. Al
-cargarlo, la sesión de nivel continúa donde estaba (sin un nuevo
-`HOOK_ON_LEVEL_INIT`) y cada mod recibe sus datos: el cronómetro de nivel
-sigue contando desde el tiempo guardado.
+**Quick saves.** A `.mods` file is written next to each quick save with
+the current level and the `HOOK_ON_STATE_SAVE` data. On load, the level
+session continues where it was (no new `HOOK_ON_LEVEL_INIT`) and each mod
+gets its data back: the level timer keeps counting from the saved time.
 
-**Cómo se detectan los eventos de actores.** Cada frame se compara la
-tabla de actores (ids en `$0D45`, animaciones en `$10D1`) con la anterior.
-Un enemigo derrotado es un actor que cambia a la animación `*_Dead` de su
-especie; el punto de control, el barril `CheckpointBarrel` que se convierte
-en `CheckpointStarSpawner`; montar, un animal con la animación de llevar a
-un Kong; las fichas, los contadores `$0571`–`$0574`. Los nombres de sprites
-y animaciones vienen del desensamblado (`tools/data/dkc1_sprites.txt`).
+**How actor events are detected.** Each frame the actor table (ids at
+`$0D45`, animations at `$10D1`) is compared with the previous one. A
+defeated enemy is an actor switching to its species' `*_Dead` animation;
+the checkpoint is the `CheckpointBarrel` turning into a
+`CheckpointStarSpawner`; mounting is an animal buddy showing the
+carrying-a-Kong animation; tokens are the `$0571`–`$0574` counters. Sprite
+and animation names come from the disassembly
+(`tools/data/dkc1_sprites.txt`).
 
-Comprobado en Jungle Hijinxs: Gnawty y Kritter derrotados, montar y caer
-de Rambi, ficha de Expresso, punto de control, meta y muerte. El resto de
-enemigos y los jefes usan las mismas reglas con sus animaciones, pero no
-se han probado uno a uno.
+Verified in Jungle Hijinxs: Gnawty and Kritter defeats, mounting and being
+knocked off Rambi, the Expresso token, the checkpoint, the goal and death.
+Other enemies and the bosses use the same rules with their own animations,
+but have not been tested one by one.
 
-**Cómo se reconoce un nivel.** El mapa del mundo también tiene `$0032 = 0`,
-así que eso solo no basta: un nivel es `$0032 = 0` con un mapa de tiles de
-nivel cargado (`$00D5 ≠ 0`). Desde que empieza hasta que sale, el nivel es
-una *sesión*. Las salas de bonus quedan dentro de la misma sesión, que
-conserva el id de entrada del principio. La meta y la muerte se leen de
-`$1929` (01 = meta, 03 = Kong perdido) solo con la pantalla a brillo
-completo, porque al cargar un nivel ese valor también cambia con la
-pantalla en negro. `$1929` también vale 01 un momento al montar un animal,
-así que la meta solo cuenta cuando la pantalla empieza a fundirse con ese
-valor puesto. La muerte también se reconoce por la animación de Kong
-derrotado.
+**How a level is recognised.** The world map also has `$0032 = 0`, so that
+alone is not enough: a level is `$0032 = 0` with a level tile map loaded
+(`$00D5 ≠ 0`). From start to exit, a level is a *session*. Bonus rooms
+stay inside the same session, which keeps the entrance id it started with.
+The goal and death are read from `$1929` (01 = goal, 03 = Kong lost) only
+with the screen at full brightness, because loading a level also changes
+that value with the screen black. `$1929` is also 01 for a moment when
+mounting an animal buddy, so the goal only counts once the screen starts
+fading with that value set. Death is also recognised by the Kong's defeat
+animation.
 
 ## API
 
-### `dkc` — estado del juego
+### `dkc` — game state
 
-| Función | Devuelve / hace |
+| Function | Returns / does |
 |---|---|
-| `dkc.frame()` | Contador de frames del juego |
-| `dkc.in_level()` | `true` mientras se juega un nivel (no en el mapa ni en tiendas) |
-| `dkc.level()` | Id del nivel en curso, o `nil` fuera de un nivel. Es la entrada principal del nivel aunque se empiece desde el barril (Jungle Hijinxs = `0x16`) |
-| `dkc.level_start()` | Cómo empezó el nivel en curso: `"main"`, `"checkpoint"`… |
-| `dkc.level_name(id)` | Nombre del nivel (`"Jungle Hijinxs"`); sin `id`, el del nivel en curso |
-| `dkc.levels()` | Los 40 niveles en el orden del juego: tablas como las de `entrance_info` |
-| `dkc.entrance_info(id)` | Datos de una entrada (`$003E`); sin `id`, la actual: `{id, level, kind, world, world_name, name, raw}`. `kind` es `main`, `checkpoint`, `bonus`, `bonus_exit`, `warp`, `map`, `shop` u `other` |
-| `dkc.area()` | Entrada actual (`$003E`); cambia en las salas de bonus |
-| `dkc.level_frames()` | Frames jugados en el nivel actual |
-| `dkc.game_mode()` | Valor crudo de `$0032` (0 = jugando) |
-| `dkc.sprite_name(id)` | Nombre de un tipo de actor (`"Gnawty"`, `"Rambi"`…); las tablas de `dkc.actor` traen también `name` |
-| `dkc.riding()` | El animal que se está montando (`ANIMAL_RAMBI`…), o `nil` |
-| `dkc.animal_tokens()` | `{rambi, expresso, winky, enguarde}` con las fichas de cada uno |
-| `dkc.bananas()` / `dkc.set_bananas(n)` | Plátanos (0..999) |
-| `dkc.lives()` / `dkc.set_lives(n)` | Vidas (0..99) |
-| `dkc.kong()` | `KONG_DONKEY` (1) o `KONG_DIDDY` (2) |
-| `dkc.kong_letters()` / `dkc.set_kong_letters(m)` | Letras KONG como máscara de 4 bits |
-| `dkc.camera()` | `x, y` de la cámara |
-| `dkc.player()` | Actor del Kong que controlas, o `nil` |
-| `dkc.actors()` | Lista de actores activos |
-| `dkc.actor(slot)` | Un actor por slot (offset par `$02..$32`) |
-| `dkc.set_actor(slot, campo, valor)` | Escribe un campo: los de la tabla de actor o cualquiera de `dkc.actor_fields` |
-| `dkc.world_to_screen(x, y)` | Posición de un actor en la pantalla (**experimental**: medido en Jungle Hijinxs) |
-| `dkc.wram.<Nombre>` | Direcciones con nombre del mapa de RAM (`dkc1_wram_gen.h`) |
-| `dkc.actor_fields.<Nombre>` | Base de cada campo de actor (dirección = base + slot) |
+| `dkc.frame()` | Game frame counter |
+| `dkc.in_level()` | `true` while playing a level (not on the map or in shops) |
+| `dkc.level()` | Id of the current level, or `nil` outside a level. It is the level's main entrance even when starting from the checkpoint (Jungle Hijinxs = `0x16`) |
+| `dkc.level_start()` | How the current level started: `"main"`, `"checkpoint"`… |
+| `dkc.level_name(id)` | Level name (`"Jungle Hijinxs"`); without `id`, the current level's |
+| `dkc.levels()` | The 40 levels in game order: tables like those of `entrance_info` |
+| `dkc.entrance_info(id)` | Data for an entrance (`$003E`); without `id`, the current one: `{id, level, kind, world, world_name, name, raw}`. `kind` is `main`, `checkpoint`, `bonus`, `bonus_exit`, `warp`, `map`, `shop` or `other` |
+| `dkc.area()` | Current entrance (`$003E`); changes in bonus rooms |
+| `dkc.level_frames()` | Frames played in the current level |
+| `dkc.game_mode()` | Raw `$0032` value (0 = playing) |
+| `dkc.sprite_name(id)` | Name of an actor type (`"Gnawty"`, `"Rambi"`…); `dkc.actor` tables also carry `name` |
+| `dkc.riding()` | The animal buddy being ridden (`ANIMAL_RAMBI`…), or `nil` |
+| `dkc.animal_tokens()` | `{rambi, expresso, winky, enguarde}` with each one's tokens |
+| `dkc.bananas()` / `dkc.set_bananas(n)` | Bananas (0..999) |
+| `dkc.lives()` / `dkc.set_lives(n)` | Lives (0..99) |
+| `dkc.kong()` | `KONG_DONKEY` (1) or `KONG_DIDDY` (2) |
+| `dkc.kong_letters()` / `dkc.set_kong_letters(m)` | KONG letters as a 4-bit mask |
+| `dkc.camera()` | Camera `x, y` |
+| `dkc.player()` | The actor of the Kong you control, or `nil` |
+| `dkc.actors()` | List of active actors |
+| `dkc.actor(slot)` | One actor by slot (even offset `$02..$32`) |
+| `dkc.set_actor(slot, field, value)` | Writes a field: those of the actor table or any of `dkc.actor_fields` |
+| `dkc.world_to_screen(x, y)` | An actor's position on screen (**experimental**: measured in Jungle Hijinxs) |
+| `dkc.wram.<Name>` | Named addresses from the RAM map (`dkc1_wram_gen.h`) |
+| `dkc.actor_fields.<Name>` | Base of each actor field (address = base + slot) |
 
-Un actor es una tabla `{slot, id, x, y, vx, vy, anim, pose, flags, state}`.
-Ids conocidos: 1 = Donkey, 2 = Diddy. Las coordenadas se anclan en los pies
-y **la Y crece hacia arriba**, así que `vy` positiva sube al actor.
+An actor is a table `{slot, id, x, y, vx, vy, anim, pose, flags, state}`.
+Known ids: 1 = Donkey, 2 = Diddy. Coordinates are anchored at the feet and
+**Y grows upward**, so a positive `vy` lifts the actor.
 
-### Crear enemigos (**experimental**)
+### Spawning enemies (**experimental**)
 
-| Función | Qué hace |
+| Function | Does |
 |---|---|
-| `dkc.spawn(sprite, x, y [, inicializador])` | Crea un actor y devuelve su slot, o `nil, motivo` |
-| `dkc.spawnable()` | Lista `{id, name, initializer}` de todo lo que se puede crear |
+| `dkc.spawn(sprite, x, y [, initializer])` | Creates an actor and returns its slot, or `nil, reason` |
+| `dkc.spawnable()` | List of `{id, name, initializer}` for everything that can be spawned |
 
-`sprite` es un nombre (`"Gnawty"`, `"klaptrap"`, sin distinguir mayúsculas)
-o un id. `x, y` van en las mismas coordenadas que `dkc.actor`; para que
-aparezca sobre el suelo, usa la `y` del jugador cuando está de pie.
+`sprite` is a name (`"Gnawty"`, `"klaptrap"`, case-insensitive) or an id.
+`x, y` use the same coordinates as `dkc.actor`; to put it on the ground,
+use the player's `y` while standing.
 
 ```lua
 local p = dkc.player()
 local slot, err = dkc.spawn("Kritter", p.x + 60, p.y)
-if not slot then print("no se pudo: " .. err) end
+if not slot then print("could not spawn: " .. err) end
 ```
 
-Cómo funciona: se ejecuta la misma secuencia que usa el juego para colocar
-los objetos del nivel (`BD:FA79`–`FABB`). Primero reserva un actor y una
-ranura de gráficos con `BD:F3F3`. Después ejecuta la plantilla del
-objeto (`B5:8052`). El actor se comporta como uno normal: camina, hace
-daño, se puede derrotar (y dispara `HOOK_ON_ENEMY_DEFEATED`) y el juego lo
-quita al quedar lejos de la cámara. Como los gráficos de los actores se
-suben a la VRAM en cada frame, puede aparecer cualquier enemigo en
-cualquier nivel con su paleta.
+How it works: it runs the same sequence the game uses to place level
+objects (`BD:FA79`–`FABB`). First `BD:F3F3` reserves an actor and a
+sprite graphics slot. Then the object's template runs (`B5:8052`). The
+actor behaves like a normal one: it walks, hurts the Kong, can be defeated
+(firing `HOOK_ON_ENEMY_DEFEATED`) and the game removes it once it is far
+from the camera. Since actor graphics are uploaded to VRAM every frame,
+any enemy can appear in any level with its own palette.
 
-Límites:
+Limits:
 
-- Solo dentro de un nivel, y solo con plantillas que usan las listas de
-  objetos de los niveles (`$BD:8000`). Para cada sprite se usa la más
-  común; el cuarto argumento elige otra de esas mismas.
-- El juego tiene 11 ranuras de gráficos de sprites; si están llenas,
-  `dkc.spawn` devuelve `nil, "no free actor slot"`.
-- No se recuerda en las listas del nivel: si se va de la cámara,
-  desaparece para siempre.
-- Comprobado en Jungle Hijinxs, en 4:3 y panorámico, con Gnawty,
-  Kritter, Klaptrap y Zinger: se ven, se mueven y hacen daño. En Gnawty y
-  Kritter también se comprobó que se derrotan al pisarlos y que desaparecen
-  fuera de cámara. Jefes, animales, barriles y objetos especiales no se han
-  probado y pueden no funcionar fuera de su sitio.
+- Only inside a level, and only with templates used by the level object
+  lists (`$BD:8000`). Each sprite uses its most common one; the fourth
+  argument picks another of those.
+- The game has 11 sprite graphics slots; when they are full, `dkc.spawn`
+  returns `nil, "no free actor slot"`.
+- It is not remembered in the level lists: once it leaves the camera, it
+  is gone for good.
+- Verified in Jungle Hijinxs, in 4:3 and widescreen, with Gnawty,
+  Kritter, Klaptrap and Zinger: they show, move and hurt the Kong. Gnawty
+  and Kritter were also checked to be defeated by stomping and to despawn
+  off camera. Bosses, animal buddies, barrels and special objects are
+  untested and may not work away from their usual place.
 
 ### `memory` — WRAM
 
-Direcciones: `0..0x1FFFF`, `$7E0000..$7FFFFF`, o la copia baja de
-`$0000..$1FFF` en los bancos `$00-$3F`/`$80-$BF`.
+Addresses: `0..0x1FFFF`, `$7E0000..$7FFFFF`, or the low mirror of
+`$0000..$1FFF` in banks `$00-$3F`/`$80-$BF`.
 
 `read_u8`, `read_s8`, `read_u16`, `read_s16`, `read_u24`, `write_u8`,
-`write_u16`, `read_bytes(dir, n)` y `write_bytes(dir, cadena)`.
+`write_u16`, `read_bytes(addr, n)` and `write_bytes(addr, string)`.
 
-Escribir en la memoria de juego cambia el juego de verdad: lo que hagas se
-guarda en los guardados rápidos y en las partidas.
+Writing game memory really changes the game: whatever you do is kept in
+quick saves and save files.
 
 ### `rom`
 
-`rom.read_u8(dir)`, `rom.read_u16(dir)` y `rom.size()`. Usan direcciones
-SNES con mapa HiROM, por ejemplo `$C00000`.
+`rom.read_u8(addr)`, `rom.read_u16(addr)` and `rom.size()`. They use SNES
+addresses with HiROM mapping, for example `$C00000`.
 
 ### `ppu`
 
-| Función | Hace |
+| Function | Does |
 |---|---|
-| `ppu.get_color(i)` / `ppu.set_color(i, r, g, b)` | Paleta CGRAM, índice 0..255, canales 0..31 |
-| `ppu.read_vram(palabra)` / `ppu.write_vram(palabra, valor)` | VRAM, palabras 0..0x7FFF |
-| `ppu.scroll(capa)` | `h, v` de la capa BG 1..4 |
+| `ppu.get_color(i)` / `ppu.set_color(i, r, g, b)` | CGRAM palette, index 0..255, channels 0..31 |
+| `ppu.read_vram(word)` / `ppu.write_vram(word, value)` | VRAM, words 0..0x7FFF |
+| `ppu.scroll(layer)` | `h, v` of BG layer 1..4 |
 
-El juego sube paletas de vez en cuando. Para tintar sin acumular, recuerda
-lo que escribiste (mira `mods/night-mode`).
+The game uploads palettes now and then. To tint without compounding,
+remember what you wrote (see `mods/night-mode`).
 
 ### `input`
 
-- `input.held(jugador)` y `input.pressed(jugador)`: máscaras de botones del
-  frame actual. `jugador` es 1 o 2 y, si se omite, 1.
-- Constantes: `BUTTON_B`, `BUTTON_Y`, `BUTTON_SELECT`, `BUTTON_START`,
+- `input.held(player)` and `input.pressed(player)`: button masks for the
+  current frame. `player` is 1 or 2 and defaults to 1.
+- Constants: `BUTTON_B`, `BUTTON_Y`, `BUTTON_SELECT`, `BUTTON_START`,
   `BUTTON_UP`, `BUTTON_DOWN`, `BUTTON_LEFT`, `BUTTON_RIGHT`, `BUTTON_A`,
-  `BUTTON_X`, `BUTTON_L` y `BUTTON_R`.
-- Para cambiar el mando, devuelve las máscaras nuevas desde
+  `BUTTON_X`, `BUTTON_L` and `BUTTON_R`.
+- To change the controller input, return new masks from
   `HOOK_BEFORE_UPDATE`.
-- `input.key_down("F")` y `input.key_pressed("F")`: teclado. Los nombres
-  son los de SDL (`"A"`, `"Space"`, `"Left Shift"`, `"F3"`, `"Keypad 1"`…).
-  Devuelven `false` con la consola o el menú abiertos, y siempre en el
-  headless.
-- `input.rumble(fuerza, frames)`: vibración del mando, `fuerza` de 0 a 1.
+- `input.key_down("F")` and `input.key_pressed("F")`: keyboard. Names are
+  SDL's (`"A"`, `"Space"`, `"Left Shift"`, `"F3"`, `"Keypad 1"`…). They
+  return `false` while the console or the menu is open, and always in the
+  headless runner.
+- `input.rumble(strength, frames)`: controller rumble, `strength` 0 to 1.
 
-### `hud` — dibujo (solo dentro de `HOOK_ON_HUD_RENDER`)
+### `hud` — drawing (only inside `HOOK_ON_HUD_RENDER`)
 
-Se dibuja en píxeles del juego: 256×224 en 4:3, o más ancho en 16:9
-(usa `hud.width()`). El dibujo va encima de la imagen y debajo de los
-filtros CRT.
+Drawing uses game pixels: 256×224 in 4:3, or wider in 16:9 (use
+`hud.width()`). It goes over the image and under the CRT filters.
 
-Colores: `0xRRGGBB` es opaco. Para usar transparencia, construye el color
-con `hud.rgba(r, g, b, a)`.
+Colours: `0xRRGGBB` is opaque. For transparency, build the colour with
+`hud.rgba(r, g, b, a)`.
 
-| Función | Hace |
+| Function | Does |
 |---|---|
-| `hud.width()`, `hud.height()` | Tamaño del lienzo |
-| `hud.rect(x, y, w, h, color)` / `hud.rect_outline(...)` | Rectángulo relleno o solo el borde |
-| `hud.pixel(x, y, color)` | Un píxel |
-| `hud.text(texto, x, y, color, escala, sombra)` | Texto con fuente 6×10 (Latin-1, acentos incluidos); `\n` salta de línea; devuelve el ancho |
-| `hud.measure(texto, escala)` | `ancho, alto` del texto |
-| `hud.load_image("archivo.png")` | Carga un PNG de la carpeta del mod (hasta 1024×1024); devuelve un id |
-| `hud.image(id, x, y, escala, voltear)` | Dibuja la imagen |
-| `hud.image_size(id)` | `ancho, alto` de la imagen |
-| `hud.image_part(id, sx, sy, sw, sh, x, y, escala, voltear, alfa)` | Dibuja un trozo (para hojas de sprites); `alfa` de 0 a 255 |
-| `hud.line(x0, y0, x1, y1, color)` | Línea |
-| `hud.circle(x, y, radio, color, relleno)` | Círculo; `relleno` es `true` si se omite |
+| `hud.width()`, `hud.height()` | Canvas size |
+| `hud.rect(x, y, w, h, color)` / `hud.rect_outline(...)` | Filled rectangle or just its outline |
+| `hud.pixel(x, y, color)` | One pixel |
+| `hud.text(text, x, y, color, scale, shadow)` | Text in a 6×10 font (Latin-1, accents included); `\n` breaks lines; returns the width |
+| `hud.measure(text, scale)` | `width, height` of the text |
+| `hud.load_image("file.png")` | Loads a PNG from the mod folder (up to 1024×1024); returns an id |
+| `hud.image(id, x, y, scale, flip)` | Draws the image |
+| `hud.image_size(id)` | `width, height` of the image |
+| `hud.image_part(id, sx, sy, sw, sh, x, y, scale, flip, alpha)` | Draws part of it (for sprite sheets); `alpha` 0 to 255 |
+| `hud.line(x0, y0, x1, y1, color)` | Line |
+| `hud.circle(x, y, radius, color, filled)` | Circle; `filled` is `true` when omitted |
 
-### `audio` — sonidos y música
+### `audio` — sounds and music
 
-Los archivos se buscan en la carpeta del mod. Se mezclan con el sonido del
-juego (después del SPC y del MSU-1) y se callan con el menú abierto.
+Files are looked up in the mod folder. They are mixed with the game sound
+(after the SPC and MSU-1) and go quiet while the menu is open.
 
-| Función | Hace |
+| Function | Does |
 |---|---|
-| `audio.load_sound("x.wav")` | Carga un efecto (`.wav` PCM de 8/16 bits o `.ogg`, hasta 60 s); devuelve un id |
-| `audio.play(id, volumen, panorama, tono)` | Lo reproduce; `panorama` de -1 a 1, `tono` 1 = normal; devuelve el id de la voz |
-| `audio.stop(voz)` | Corta esa voz |
-| `audio.load_music("x.ogg")` | Abre una pista larga (`.ogg` por streaming, o `.wav`) |
-| `audio.play_music(id, volumen, bucle)` | La empieza desde el principio; `bucle` es `true` si se omite |
-| `audio.stop_music(id)`, `audio.resume_music(id, true)` | Pausa o reanuda |
-| `audio.music_volume(id, v)`, `audio.music_playing(id)` | Volumen y estado |
-| `audio.game_volume(v)` | Baja la música y efectos del juego (0 a 1), por ejemplo para poner tu propia música; si varios mods lo piden, gana el más bajo |
+| `audio.load_sound("x.wav")` | Loads an effect (8/16-bit PCM `.wav` or `.ogg`, up to 60 s); returns an id |
+| `audio.play(id, volume, pan, pitch)` | Plays it; `pan` -1 to 1, `pitch` 1 = normal; returns the voice id |
+| `audio.stop(voice)` | Stops that voice |
+| `audio.load_music("x.ogg")` | Opens a long track (streamed `.ogg`, or `.wav`) |
+| `audio.play_music(id, volume, loop)` | Starts it from the beginning; `loop` is `true` when omitted |
+| `audio.stop_music(id)`, `audio.resume_music(id, true)` | Pause or resume |
+| `audio.music_volume(id, v)`, `audio.music_playing(id)` | Volume and state |
+| `audio.game_volume(v)` | Lowers the game's music and effects (0 to 1), for example to play your own music; if several mods ask, the lowest wins |
 
-### Guardado y opciones de menú
+### Storage and menu options
 
-| Función | Hace |
+| Function | Does |
 |---|---|
-| `mod_storage_save(clave, valor)` | Guarda `valor` en `mod_storage/<id>.txt` |
-| `mod_storage_load(clave)` | Devuelve la cadena guardada, o `nil` |
-| `mod_storage_load_number(clave)` | Devuelve el valor como número, o `nil` |
-| `mod_storage_load_bool(clave)` | Devuelve el valor como booleano, o `nil` |
-| `mod_storage_remove(clave)` | Borra la clave |
-| `hook_mod_menu_checkbox(nombre, defecto, fn(v))` | Casilla en las opciones del mod |
-| `hook_mod_menu_slider(nombre, defecto, min, max, fn(v))` | Deslizador |
-| `hook_mod_menu_button(nombre, fn())` | Botón |
+| `mod_storage_save(key, value)` | Saves `value` in `mod_storage/<id>.txt` |
+| `mod_storage_load(key)` | Returns the saved string, or `nil` |
+| `mod_storage_load_number(key)` | Returns the value as a number, or `nil` |
+| `mod_storage_load_bool(key)` | Returns the value as a boolean, or `nil` |
+| `mod_storage_remove(key)` | Deletes the key |
+| `hook_mod_menu_checkbox(name, default, fn(v))` | Checkbox in the mod's options |
+| `hook_mod_menu_slider(name, default, min, max, fn(v))` | Slider |
+| `hook_mod_menu_button(name, fn())` | Button |
 
-Las opciones de casilla y deslizador recuerdan su valor entre sesiones: al
-cargar el mod, la función recibe una vez el valor guardado.
+Checkbox and slider options remember their value between sessions: when
+the mod loads, the function gets the saved value once.
 
-### Otros
+### Other
 
-| Función o variable | Hace |
+| Function or variable | Does |
 |---|---|
-| `print(...)`, `log(...)` | Escriben en la terminal y en la consola, con el id del mod |
-| `notify(texto)` | Muestra un aviso en pantalla unos segundos |
-| `require("modulo")` | Carga `modulo.lua` de la carpeta del mod; `a.b` busca `a/b.lua` |
-| `run(fn, ...)` / `wait(frames)` | Tareas: `run` lanza una corrutina y `wait` la duerme esos frames de juego |
-| `hook_chat_command(nombre, ayuda, fn(args))` | Comando `/nombre` en la consola; `fn` recibe el resto de la línea. Si devuelve `false`, se muestra la ayuda |
-| `shared_set(clave, valor)`, `shared_get(clave)` | Valores (número, cadena, booleano) compartidos entre todos los mods; `nil` borra |
-| `mod_enabled(id)` | `true` si ese mod está activo |
-| `LEVEL_EXIT_COMPLETE`, `LEVEL_EXIT_DEATH`, `LEVEL_EXIT_QUIT` | Motivos de `HOOK_ON_LEVEL_EXIT` |
-| `ANIMAL_RAMBI`, `ANIMAL_EXPRESSO`, `ANIMAL_WINKY`, `ANIMAL_ENGUARDE`, `ANIMAL_SQUAWKS` | Ids de sprite de los animales |
-| `MOD_ID`, `MOD_NAME`, `DKC_MOD_API_VERSION` | Datos del mod y versión de la API |
+| `print(...)`, `log(...)` | Write to the terminal and the console, tagged with the mod id |
+| `notify(text)` | Shows an on-screen notice for a few seconds |
+| `require("module")` | Loads `module.lua` from the mod folder; `a.b` looks for `a/b.lua` |
+| `run(fn, ...)` / `wait(frames)` | Tasks: `run` starts a coroutine and `wait` sleeps it for that many game frames |
+| `hook_chat_command(name, help, fn(args))` | Console command `/name`; `fn` gets the rest of the line. Returning `false` shows the help |
+| `shared_set(key, value)`, `shared_get(key)` | Values (number, string, boolean) shared by all mods; `nil` deletes |
+| `mod_enabled(id)` | `true` if that mod is enabled |
+| `LEVEL_EXIT_COMPLETE`, `LEVEL_EXIT_DEATH`, `LEVEL_EXIT_QUIT` | Reasons for `HOOK_ON_LEVEL_EXIT` |
+| `ANIMAL_RAMBI`, `ANIMAL_EXPRESSO`, `ANIMAL_WINKY`, `ANIMAL_ENGUARDE`, `ANIMAL_SQUAWKS` | Animal buddy sprite ids |
+| `MOD_ID`, `MOD_NAME`, `DKC_MOD_API_VERSION` | Mod data and API version |
 
-## Ejemplos incluidos (`mods/`)
+## Included examples (`mods/`)
 
-| Mod | Qué muestra |
+| Mod | Shows |
 |---|---|
-| `hud-info` | HUD con opciones (casilla y deslizadores) |
-| `level-timer` | Meta y muerte, guardado de récords, imagen PNG y botón de menú |
-| `stats` | Eventos de enemigos, animales y fichas; contador en pantalla y `/stats` |
-| `commands` | Comandos de consola (`/vidas`, `/bananas`, `/letras`, `/info`, `/enemigo`) |
-| `infinite-lives.lua` | Mod de un solo archivo que escribe en la memoria |
-| `moon-jump.lua` | Leer el mando y mover al jugador (`set_actor`) |
-| `night-mode` | Tintar la paleta con `ppu` |
-| `_template` | Plantilla para empezar |
+| `hud-info` | HUD with options (checkbox and sliders) |
+| `level-timer` | Goal and death, saving records, a PNG image and a menu button |
+| `stats` | Enemy, animal buddy and token events; on-screen counter and `/stats` |
+| `commands` | Console commands (`/lives`, `/bananas`, `/letters`, `/info`, `/enemy`) |
+| `infinite-lives.lua` | Single-file mod that writes memory |
+| `moon-jump.lua` | Reading the controller and moving the player (`set_actor`) |
+| `night-mode` | Tinting the palette with `ppu` |
+| `_template` | Starting template |
 
-La tabla de entradas sale de los nombres `EntranceID` del desensamblado de
-DKC1 de Yoshifanatic1 (`tools/data/dkc1_entrances.txt`);
-`tools/gen_mod_levels.py` genera `runner/dkc1_mod_levels.inc`.
+The entrance table comes from the `EntranceID` names in Yoshifanatic1's
+DKC1 disassembly (`tools/data/dkc1_entrances.txt`);
+`tools/gen_mod_levels.py` generates `runner/dkc1_mod_levels.inc`.
 
-## Diferencias con sm64coopdx
+## Differences from sm64coopdx
 
-Lo que coopdx hace y aquí no está, y por qué:
+What coopdx has that is missing here, and why:
 
-- **Juego en red.** coopdx sincroniza objetos y jugadores con código del
-  propio port; aquí el juego es la ROM recompilada tal cual, sin modelo de
-  red.
-- **Crear objetos nuevos o cambiar su comportamiento** (`spawn_object`,
-  `hook_behavior`). En DKC eso exige llamar rutinas internas del juego; por
-  ahora solo se pueden leer y modificar los actores que ya existen
-  (`dkc.actors`, `dkc.set_actor`).
-- **Modelos y texturas personalizados.** Se puede cambiar la paleta y la
-  VRAM con `ppu`, y dibujar PNG encima con `hud`; no hay reemplazo de
-  sprites por archivos.
+- **Online play.** coopdx syncs objects and players with the port's own
+  code; here the game is the recompiled ROM as is, with no network model.
+- **Custom object behaviour** (`hook_behavior`). Existing actors can be
+  read and changed (`dkc.actors`, `dkc.set_actor`) and level objects can
+  be spawned (`dkc.spawn`), but their behaviour is the game's own.
+- **Custom models and textures.** The palette and VRAM can be changed with
+  `ppu`, and PNGs drawn on top with `hud`; there is no sprite replacement
+  from files.
 
-## Pruebas sin ventana
+## Headless testing
 
-El ejecutable headless carga mods solo si se lo pides:
+The headless runner only loads mods when asked:
 
 ```bash
 DKC1_MODS=hud-info,level-timer DKC1_MODS_DIR=mods ./build/linux/dkc1_snesrecomp_headless "Donkey Kong Country (USA).sfc" 600
 ```
 
-- `DKC1_USER_DIR` guarda el almacenamiento de los mods en disco; sin ella
-  todo queda en memoria.
-- `DKC1_MODS_MENU=dar` abre el menú y pulsa teclas: `u`/`d`/`l`/`r` son
-  las flechas, `a` acepta y `b` vuelve. Sirve para hacer capturas con
+- `DKC1_USER_DIR` keeps mod storage on disk; without it everything stays
+  in memory.
+- `DKC1_MODS_MENU=dar` opens the menu and presses keys: `u`/`d`/`l`/`r`
+  are the arrows, `a` accepts and `b` goes back. Useful for captures with
   `DKC1_FRAME_PPM_*`.
-- `DKC1_MODS_WATCH=1` activa la recarga automática (por defecto, solo en
-  escritorio).
-- `state_save` y `state_load` de los scripts `.dks` también escriben y leen
-  el archivo `.mods`.
-- `DKC1_MODS_CONSOLE="help;vidas 9"` ejecuta comandos de consola al
-  empezar y deja la consola abierta. Con `DKC1_MODS_CONSOLE_FRAME=N` los
-  ejecuta después del frame N (por ejemplo, ya dentro de un nivel).
-- Sin `DKC1_MODS`, el headless funciona exactamente igual que antes: los
-  hashes de regresión no cambian.
+- `DKC1_MODS_WATCH=1` turns on auto reload (desktop only by default).
+- `state_save` and `state_load` in `.dks` scripts also write and read the
+  `.mods` file.
+- `DKC1_MODS_CONSOLE="help;lives 9"` runs console commands at start and
+  leaves the console open. With `DKC1_MODS_CONSOLE_FRAME=N` they run after
+  frame N (for example, once inside a level).
+- Without `DKC1_MODS`, the headless runner behaves exactly as before: the
+  regression hashes do not change.
 
-## Mantenimiento
+## Maintenance
 
-- `tools/gen_mod_symbols.py` regenera `runner/dkc1_mod_symbols.inc` (los
-  nombres de `dkc.wram` y `dkc.actor_fields`) a partir de
-  `dkc1_wram_gen.h`. `--check` avisa si el archivo está desfasado.
-- `tools/gen_mod_font.py` regenera la fuente a partir de X11 misc-fixed
-  6×10, que es de dominio público.
-- `tools/gen_mod_levels.py` regenera `runner/dkc1_mod_levels.inc` (nombres
-  de niveles y entradas) y `runner/dkc1_mod_sprites.inc` (nombres de
-  sprites). `--check` avisa si el archivo está desfasado.
-- La carga de PNG usa `third_party/stb/stb_image.h` y la de OGG
-  `third_party/stb/stb_vorbis.c` (compilado aparte en
-  `runner/dkc1_mods_vorbis.c`), ambos con licencia MIT o de dominio público.
+- `tools/gen_mod_symbols.py` regenerates `runner/dkc1_mod_symbols.inc`
+  (the `dkc.wram` and `dkc.actor_fields` names) from `dkc1_wram_gen.h`.
+  `--check` warns when the file is stale.
+- `tools/gen_mod_font.py` regenerates the font from the public-domain X11
+  misc-fixed 6×10.
+- `tools/gen_mod_levels.py` regenerates `runner/dkc1_mod_levels.inc`
+  (level and entrance names) and `runner/dkc1_mod_sprites.inc` (sprite
+  names). `--check` warns when a file is stale.
+- PNG loading uses `third_party/stb/stb_image.h` and OGG loading
+  `third_party/stb/stb_vorbis.c` (built separately in
+  `runner/dkc1_mods_vorbis.c`), both MIT or public domain.

@@ -1,5 +1,5 @@
--- name: Cronómetro de nivel
--- description: Mide cuánto tardas en cada nivel y guarda tu mejor tiempo.
+-- name: Level timer
+-- description: Times each level and keeps your best time.
 -- author: DKC1Recomp
 -- version: 1.2
 
@@ -26,15 +26,15 @@ end)
 hook_event(HOOK_ON_LEVEL_COMPLETE, function(l)
   if not running then return end
   running = false
-  local name = dkc.level_name(l) or ("nivel " .. l)
+  local name = dkc.level_name(l) or ("level " .. l)
   if not from_start then
-    notify(name .. ": " .. fmt(frames) .. " (desde el barril, sin récord)")
+    notify(name .. ": " .. fmt(frames) .. " (from a checkpoint, no record)")
   elseif not best or frames < best then
     best = frames
     mod_storage_save(key(l), frames)
-    notify(name .. ": ¡nuevo récord! " .. fmt(frames))
+    notify(name .. ": new record! " .. fmt(frames))
   else
-    notify(name .. ": " .. fmt(frames) .. "  (récord " .. fmt(best) .. ")")
+    notify(name .. ": " .. fmt(frames) .. "  (record " .. fmt(best) .. ")")
   end
 end)
 
@@ -62,18 +62,18 @@ hook_event(HOOK_UPDATE, function()
   if running then frames = frames + 1 end
 end)
 
-hook_mod_menu_button("Borrar récord de este nivel", function()
+hook_mod_menu_button("Clear this level's record", function()
   if level then
     mod_storage_remove(key(level))
     best = nil
-    notify("Récord borrado")
+    notify("Record cleared")
   end
 end)
 
 hook_event(HOOK_ON_HUD_RENDER, function()
   if not level or not dkc.in_level() then return end
   local text = fmt(frames)
-  if best then text = text .. "\nMejor " .. fmt(best) end
+  if best then text = text .. "\nBest " .. fmt(best) end
   local w, h = hud.measure(text)
   local x = hud.width() - w - 22
   hud.rect(x - 4, 4, w + 24, h + 6, hud.rgba(0, 0, 0, 150))

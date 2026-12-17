@@ -1,10 +1,10 @@
--- name: Salto lunar
--- description: Mantén R para flotar hacia arriba. Solo para explorar.
+-- name: Moon jump
+-- description: Hold R to float upward. For exploring only.
 -- author: DKC1Recomp
 -- version: 1.0
 
 local power = 3
-hook_mod_menu_slider("Fuerza", 3, 1, 8, function(v) power = v end)
+hook_mod_menu_slider("Strength", 3, 1, 8, function(v) power = v end)
 
 hook_event(HOOK_UPDATE, function()
   if not dkc.in_level() then return end

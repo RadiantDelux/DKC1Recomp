@@ -1,5 +1,5 @@
--- name: Estadísticas
--- description: Cuenta enemigos derrotados, muertes, monturas y fichas; total y por nivel.
+-- name: Stats
+-- description: Counts defeated enemies, deaths, rides and animal tokens.
 -- author: DKC1Recomp
 -- version: 1.0
 
@@ -16,7 +16,7 @@ local function add(key)
   return n
 end
 
-hook_mod_menu_checkbox("Mostrar en pantalla", true, function(v) show = v end)
+hook_mod_menu_checkbox("Show on screen", true, function(v) show = v end)
 
 hook_event(HOOK_ON_LEVEL_INIT, function() level_kills = 0 end)
 
@@ -28,19 +28,19 @@ end)
 
 hook_event(HOOK_ON_DEATH, function() add("deaths") end)
 hook_event(HOOK_ON_LEVEL_COMPLETE, function() add("levels") end)
-hook_event(HOOK_ON_CHECKPOINT, function() notify("Punto de control") end)
+hook_event(HOOK_ON_CHECKPOINT, function() notify("Checkpoint") end)
 
 hook_event(HOOK_ON_ANIMAL_MOUNT, function(buddy)
   add("rides")
-  notify("¡Montas a " .. (ANIMALS[buddy] or "un animal") .. "!")
+  notify("Riding " .. (ANIMALS[buddy] or "an animal buddy") .. "!")
 end)
 
 hook_event(HOOK_ON_ANIMAL_TOKEN, function(buddy, count)
-  notify(string.format("Ficha de %s: %d/3", ANIMALS[buddy] or "?", count))
+  notify(string.format("%s token: %d/3", ANIMALS[buddy] or "?", count))
 end)
 
-hook_chat_command("stats", "muestra las estadísticas guardadas", function()
-  print(string.format("Enemigos: %d  Muertes: %d  Niveles: %d  Monturas: %d",
+hook_chat_command("stats", "shows the saved stats", function()
+  print(string.format("Enemies: %d  Deaths: %d  Levels: %d  Rides: %d",
     mod_storage_load_number("kills") or 0, mod_storage_load_number("deaths") or 0,
     mod_storage_load_number("levels") or 0, mod_storage_load_number("rides") or 0))
   for _, name in ipairs({"Gnawty", "Kritter", "Klaptrap", "Zinger", "Necky", "Klump"}) do
@@ -51,7 +51,7 @@ end)
 
 hook_event(HOOK_ON_HUD_RENDER, function()
   if not show or not dkc.in_level() then return end
-  local text = "Enemigos " .. level_kills
+  local text = "Enemies " .. level_kills
   local w, h = hud.measure(text)
   hud.rect(4, hud.height() - h - 10, w + 8, h + 6, hud.rgba(0, 0, 0, 150))
   hud.text(text, 8, hud.height() - h - 7, 0xffffff, 1, 0x000000)

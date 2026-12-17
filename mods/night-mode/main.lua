@@ -1,5 +1,5 @@
--- name: Modo noche
--- description: Oscurece y azula la paleta del juego. Ejemplo de ppu.set_color.
+-- name: Night mode
+-- description: Darkens the game palette and tints it blue. Example of ppu.set_color.
 -- author: DKC1Recomp
 -- version: 1.0
 
@@ -7,7 +7,7 @@ local strength = 50          -- percent
 local written = {}           -- last colour we wrote to each CGRAM entry
 local base = {}              -- the game's own colour behind it
 
-hook_mod_menu_slider("Intensidad", 50, 0, 100, function(v)
+hook_mod_menu_slider("Strength", 50, 0, 100, function(v)
   strength = v
   written = {}               -- re-tint everything with the new strength
 end)

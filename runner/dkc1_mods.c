@@ -468,13 +468,13 @@ static void ModFail(Mod *m, const char *message) {
   line[n] = 0;
   CopyString(m->error, sizeof m->error, line);
   m->errored = true;
-  ConsoleLog("Error en %s: %s", m->id, line);
+  ConsoleLog("Error in %s: %s", m->id, line);
   if (IsConsoleMod(m)) {
     ModUnload(m);
     return;
   }
   char note[160];
-  snprintf(note, sizeof note, "Mod '%s' detenido: %.120s", m->name, line);
+  snprintf(note, sizeof note, "Mod '%s' stopped: %.120s", m->name, line);
   Dkc1ModsNotify(note);
   ModUnload(m);
 }
@@ -756,7 +756,7 @@ void Dkc1ModsReload(void) {
   UnloadAll();
   LoadAll();
   char note[96];
-  snprintf(note, sizeof note, "Mods recargados (%d activos)",
+  snprintf(note, sizeof note, "Mods reloaded (%d enabled)",
            Dkc1ModsEnabledCount());
   Dkc1ModsNotify(note);
 }
@@ -2167,7 +2167,7 @@ static void ToggleMod(Mod *m) {
   char other[96];
   if (!m->enabled && IncompatibleWithEnabled(m, other, sizeof other)) {
     char note[200];
-    snprintf(note, sizeof note, "'%s' es incompatible con '%s'", m->name, other);
+    snprintf(note, sizeof note, "'%s' is incompatible with '%s'", m->name, other);
     Dkc1ModsNotify(note);
     return;
   }
@@ -2272,20 +2272,20 @@ static void DrawMenu(void) {
   const int max_chars = (panel_w - 16) / kDkc1ModFontWidth;
   const int rows = 12;
   if (s_menu.page == kPageMain) {
-    DrawText("MENÚ", tx, y, kMenuHi, 2);
+    DrawText("MENU", tx, y, kMenuHi, 2);
     y += 28;
     char mods_label[64];
-    snprintf(mods_label, sizeof mods_label, "Mods (%d activos de %d)",
+    snprintf(mods_label, sizeof mods_label, "Mods (%d of %d enabled)",
              Dkc1ModsEnabledCount(), s_mod_count);
-    const char *items[4] = {"Continuar", mods_label, "Recargar mods",
-                            "Abrir carpeta de mods"};
+    const char *items[4] = {"Continue", mods_label, "Reload mods",
+                            "Open mods folder"};
     for (int i = 0; i < MainItemCount(); i++) {
       const bool sel = s_menu.cursor[kPageMain] == i;
       DrawText(sel ? ">" : " ", tx, y, kMenuHi, 1);
       DrawText(items[i], tx + 10, y, sel ? kMenuHi : kMenuText, 1);
       y += 14;
     }
-    WrapText("Esc/B: volver   Intro/A: elegir", tx, y0 + panel_h - 26,
+    WrapText("Esc/B: back   Enter/A: select", tx, y0 + panel_h - 26,
              max_chars, 1, kMenuDim);
     WrapText(s_dirs[0], tx, y0 + panel_h - 14, max_chars, 1, kMenuDim);
     return;
@@ -2294,8 +2294,8 @@ static void DrawMenu(void) {
     DrawText("MODS", tx, y, kMenuHi, 2);
     y += 26;
     if (!s_mod_count) {
-      WrapText("No hay mods. Copia una carpeta con main.lua (o un archivo "
-               ".lua) en la carpeta de mods y elige Recargar mods.",
+      WrapText("No mods found. Copy a folder with main.lua (or a .lua "
+               "file) into the mods folder and choose Reload mods.",
                tx, y, max_chars, 6, kMenuText);
       return;
     }
@@ -2323,11 +2323,11 @@ static void DrawMenu(void) {
     } else {
       char info[400];
       snprintf(info, sizeof info, "%s%s%s%s%s", m->description,
-               m->author[0] ? "  Autor: " : "", m->author,
+               m->author[0] ? "  Author: " : "", m->author,
                m->version[0] ? "  v" : "", m->version);
       WrapText(info, tx, fy, max_chars, 3, kMenuDim);
     }
-    WrapText("A: activar   >: opciones   B: volver", tx,
+    WrapText("A: toggle   >: options   B: back", tx,
              y0 + panel_h - 14, max_chars, 1, kMenuDim);
     return;
   }
@@ -2348,7 +2348,7 @@ static void DrawMenu(void) {
     DrawText(label, tx + 10, y, sel ? kMenuHi : kMenuText, 1);
     y += 12;
   }
-  WrapText("A: cambiar   </>: ajustar   B: volver", tx, y0 + panel_h - 14,
+  WrapText("A: toggle   </>: adjust   B: back", tx, y0 + panel_h - 14,
            max_chars, 1, kMenuDim);
 }
 
@@ -2999,7 +2999,7 @@ static void ConsoleLua(const char *code) {
     id[n] = 0;
     m = FindMod(id);
     if (!m || !m->L) {
-      ConsoleLog("El mod '%s' no está activo", id);
+      ConsoleLog("Mod '%s' is not enabled", id);
       return;
     }
     code += 1 + n;
@@ -3011,7 +3011,7 @@ static void ConsoleLua(const char *code) {
     if (!ModCreateState(m)) return;
   }
   if (!*code) {
-    ConsoleLog("Uso: /lua <código>  o  /lua @mod <código>");
+    ConsoleLog("Usage: /lua <code>  or  /lua @mod <code>");
     return;
   }
   lua_State *L = m->L;
@@ -3094,7 +3094,7 @@ static void WatchMods(void) {
         CallMod(m, 0, 0, kCallBudget);
       }
       char note[160];
-      snprintf(note, sizeof note, "Mod '%s' recargado", m->name);
+      snprintf(note, sizeof note, "Mod '%s' reloaded", m->name);
       Dkc1ModsNotify(note);
     }
   }
@@ -3149,7 +3149,7 @@ static void ConsoleRun(const char *line) {
   while (*args == ' ') args++;
   ConsoleLog("> /%s%s%s", name, *args ? " " : "", args);
   if (strcmp(name, "help") == 0) {
-    ConsoleLog("/help /mods /reload /clear /lua <código>");
+    ConsoleLog("/help /mods /reload /clear /lua <code>");
     for (int i = 0; i < s_mod_count; i++)
       for (int c = 0; s_mods[i].L && c < s_mods[i].command_count; c++)
         ConsoleLog("/%s  %s", s_mods[i].commands[c].name,
@@ -3174,12 +3174,12 @@ static void ConsoleRun(const char *line) {
       if (CallMod(m, 1, 1, kCallBudget)) {
         const bool handled = lua_isnil(m->L, -1) || lua_toboolean(m->L, -1);
         lua_pop(m->L, 1);
-        if (!handled) ConsoleLog("Uso: /%s %s", name, m->commands[c].description);
+        if (!handled) ConsoleLog("Usage: /%s %s", name, m->commands[c].description);
       }
       return;
     }
   }
-  ConsoleLog("Comando desconocido: /%s  (prueba /help)", name);
+  ConsoleLog("Unknown command: /%s  (try /help)", name);
 }
 
 bool Dkc1ModConsoleIsOpen(void) { return s_console.open; }
