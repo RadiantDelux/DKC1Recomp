@@ -154,8 +154,11 @@ argument it reuses the last verified ROM or opens a zenity/kdialog picker when
 one is installed. There is no native menu bar or settings panel; keyboard
 shortcuts match macOS and Windows, `DKC1_*` environment variables apply as
 documented, and preferences persist in `linux.ini` under
-`~/.local/share/Flat2VR/DKC1Recomp/`. Reconstruct and CRT presentation modes
-need the Metal or Windows OpenGL presenters and are unavailable here.
+`~/.local/share/Flat2VR/DKC1Recomp/`. Linux presents through the shared
+OpenGL presenter (SDL_Renderer is the fallback), so Reconstruct and the CRT
+filters work here too. Desktop shortcuts: `F10` switches 4:3/16:9,
+`Shift+F10` (or the controller's L3) cycles Flat, CRT, CRT-Lottes and
+CRT-Hyllian, and `Shift+Esc` (or R3) opens the mods menu.
 
 ### macOS
 

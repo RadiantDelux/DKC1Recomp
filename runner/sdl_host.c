@@ -1460,6 +1460,21 @@ static int16_t UpPositiveAxis(SDL_GameController *pad, SDL_GameControllerAxis ax
   return (int16_t)(value > 32767 ? 32767 : value);
 }
 
+static void CycleDisplayFilter(void);
+static void OpenOverlayMenu(void);
+
+/* True when a player or assist binding uses this controller button, so a
+ * built-in shortcut on it must stay out of the way. */
+static bool PadButtonBound(int standard_button) {
+  const int value = DKC1_PAD_BUTTON(standard_button);
+  for (int p = 0; p < 2; p++)
+    for (int i = 0; i < DKC1_MAX_BINDINGS; i++)
+      if (s_controls.pads[p][i] == value) return true;
+  for (int i = 0; i < DKC1_MAX_ASSIST_BINDINGS; i++)
+    if (s_controls.assist_pads[i] == value) return true;
+  return false;
+}
+
 static uint32_t PollInput(void) {
   s_host_actions = 0;
   if (!(SDL_GetWindowFlags(s_window) & SDL_WINDOW_INPUT_FOCUS) ||
@@ -1504,6 +1519,24 @@ static uint32_t PollInput(void) {
       (menu_buttons&(kDkc1GamepadStart|kDkc1GamepadBack))==(kDkc1GamepadStart|kDkc1GamepadBack)) {
     if (!s_input_release_gate) OpenPauseMenu(0);
     return 0;
+  }
+  /* Controller shortcuts on every desktop: L3 (left stick click) cycles the
+   * display filter and R3 opens the mods menu, unless that click is bound
+   * to a game or assist button. They act once per press. */
+  {
+    enum { kLeftStickButton = 7, kRightStickButton = 8 }; /* SDL standard */
+    static unsigned previous;
+    const unsigned held = menu_buttons & (kDkc1GamepadLeftStick | kDkc1GamepadRightStick);
+    const unsigned pressed = held & ~previous;
+    previous = held;
+    if (!s_input_release_gate) {
+      if ((pressed & kDkc1GamepadLeftStick) && !PadButtonBound(kLeftStickButton))
+        CycleDisplayFilter();
+      if ((pressed & kDkc1GamepadRightStick) && !PadButtonBound(kRightStickButton)) {
+        OpenOverlayMenu();
+        return 0;
+      }
+    }
   }
   s_host_actions = Dkc1ApplyAssistGate(Dkc1MapAssistBindings(
       s_controls.assist_keys, s_controls.assist_pads, KeyPressed, (void *)keys,
@@ -2081,6 +2114,11 @@ static void CycleDisplayFilter(void) {
   Dkc1MacApplyGraphics(&next);
   snprintf(s_status, sizeof s_status, "filter: %s",
            Dkc1CrtDisplayName(s_graphics.display));
+  static const char *const kNames[] = {"Flat", "CRT television", "CRT-Lottes", "CRT-Hyllian"};
+  char note[64];
+  snprintf(note, sizeof note, "Filter: %s",
+           s_graphics.display >= 0 && s_graphics.display < 4 ? kNames[s_graphics.display] : "?");
+  Dkc1ModsNotify(note);
 }
 
 static int ModKeyScancode(const char *name) {

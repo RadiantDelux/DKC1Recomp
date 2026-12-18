@@ -28,7 +28,11 @@ Linux has been tested.
 - **Menu:** on Linux, `Esc`, the controller's Guide button or Start+Select
   open the menu (the game pauses). On Windows and macOS those keys still
   open the native pause menu; the mods menu opens with `Shift+Esc`, which
-  also works on Linux.
+  also works on Linux. On every desktop, clicking the controller's right
+  stick (R3) opens the mods menu, and the d-pad, `A` and `B` drive it.
+  Clicking the left stick (L3) cycles the display filter (Flat, CRT,
+  CRT-Lottes, CRT-Hyllian, like `Shift+F10`). Neither click does this if
+  it is bound to a game or assist button in the controls.
   - **Mods**: `A`/`Enter` enables or disables a mod at once, and `→` opens
     its options.
   - **Reload mods** (or `F5` at any time) rereads the files from disk, so
