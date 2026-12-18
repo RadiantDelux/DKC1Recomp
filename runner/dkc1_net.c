@@ -64,7 +64,7 @@ static struct {
   uint16_t chat_seq;
   Dkc1NetEvent events[kMaxEvents];
   int event_head, event_count;
-} s_net = {.sock = kNoSocket, .local_id = -1};
+} s_session_net = {.sock = kNoSocket, .local_id = -1};
 
 static void SetError(char *error, size_t size, const char *text) {
   if (error && size) snprintf(error, size, "%s", text);
@@ -86,14 +86,14 @@ static void CleanText(char *out, size_t size, const uint8_t *in, size_t len) {
 }
 
 static void PushEvent(Dkc1NetEventType type, int player, const char *text) {
-  if (s_net.event_count == kMaxEvents) return;
+  if (s_session_net.event_count == kMaxEvents) return;
   Dkc1NetEvent *e =
-      &s_net.events[(s_net.event_head + s_net.event_count++) % kMaxEvents];
+      &s_session_net.events[(s_session_net.event_head + s_session_net.event_count++) % kMaxEvents];
   memset(e, 0, sizeof *e);
   e->type = type;
   e->player = player;
   if (player >= 0 && player < kDkc1NetMaxPlayers)
-    snprintf(e->name, sizeof e->name, "%s", s_net.slots[player].peer.name);
+    snprintf(e->name, sizeof e->name, "%s", s_session_net.slots[player].peer.name);
   if (text) snprintf(e->text, sizeof e->text, "%s", text);
 }
 
@@ -129,13 +129,13 @@ static bool OpenSocket(int port, char *error, size_t error_size) {
     SetError(error, error_size, port ? "that port is already in use" : "cannot bind a UDP socket");
     return false;
   }
-  s_net.sock = s;
+  s_session_net.sock = s;
   return true;
 }
 
 static void SendTo(const struct sockaddr_in *to, const uint8_t *data, size_t len) {
-  if (s_net.sock == kNoSocket) return;
-  sendto(s_net.sock, (const char *)data, (int)len, 0, (const struct sockaddr *)to,
+  if (s_session_net.sock == kNoSocket) return;
+  sendto(s_session_net.sock, (const char *)data, (int)len, 0, (const struct sockaddr *)to,
          sizeof *to);
 }
 
@@ -155,42 +155,42 @@ static bool SameAddr(const struct sockaddr_in *a, const struct sockaddr_in *b) {
 
 /* Host: to every client but one (-1 for all). Client: to the host. */
 static void Broadcast(const uint8_t *data, size_t len, int except) {
-  if (s_net.mode == kDkc1NetHosting) {
+  if (s_session_net.mode == kDkc1NetHosting) {
     for (int i = 0; i < kDkc1NetMaxPlayers; i++)
-      if (i != s_net.local_id && i != except && s_net.slots[i].peer.present)
-        SendTo(&s_net.slots[i].addr, data, len);
-  } else if (s_net.mode != kDkc1NetOff) {
-    SendTo(&s_net.host_addr, data, len);
+      if (i != s_session_net.local_id && i != except && s_session_net.slots[i].peer.present)
+        SendTo(&s_session_net.slots[i].addr, data, len);
+  } else if (s_session_net.mode != kDkc1NetOff) {
+    SendTo(&s_session_net.host_addr, data, len);
   }
 }
 
 static void SendRoster(void) {
   uint8_t p[kMaxPacket];
-  size_t n = Header(p, kPacketRoster, s_net.local_id);
+  size_t n = Header(p, kPacketRoster, s_session_net.local_id);
   for (int i = 0; i < kDkc1NetMaxPlayers; i++) {
-    p[n++] = s_net.slots[i].peer.present;
-    memcpy(p + n, s_net.slots[i].peer.name, kDkc1NetNameMax);
+    p[n++] = s_session_net.slots[i].peer.present;
+    memcpy(p + n, s_session_net.slots[i].peer.name, kDkc1NetNameMax);
     n += kDkc1NetNameMax;
   }
   Broadcast(p, n, -1);
 }
 
 static void ClearSlot(int id) {
-  memset(&s_net.slots[id], 0, sizeof s_net.slots[id]);
-  s_net.slots[id].last_chat = -1;
+  memset(&s_session_net.slots[id], 0, sizeof s_session_net.slots[id]);
+  s_session_net.slots[id].last_chat = -1;
 }
 
 static void Reset(void) {
-  if (s_net.sock != kNoSocket) CloseSocket(s_net.sock);
-  s_net.sock = kNoSocket;
-  s_net.mode = kDkc1NetOff;
-  s_net.local_id = -1;
-  s_net.frames = s_net.silent_frames = 0;
+  if (s_session_net.sock != kNoSocket) CloseSocket(s_session_net.sock);
+  s_session_net.sock = kNoSocket;
+  s_session_net.mode = kDkc1NetOff;
+  s_session_net.local_id = -1;
+  s_session_net.frames = s_session_net.silent_frames = 0;
   for (int i = 0; i < kDkc1NetMaxPlayers; i++) ClearSlot(i);
 }
 
 static void Close(const char *why) {
-  if (s_net.mode == kDkc1NetOff) return;
+  if (s_session_net.mode == kDkc1NetOff) return;
   Reset();
   PushEvent(kDkc1NetEventClosed, -1, why);
 }
@@ -199,11 +199,11 @@ bool Dkc1NetHost(int port, const char *name, char *error, size_t error_size) {
   Dkc1NetLeave();
   if (port <= 0 || port > 65535) { SetError(error, error_size, "port must be 1-65535"); return false; }
   if (!OpenSocket(port, error, error_size)) return false;
-  s_net.mode = kDkc1NetHosting;
-  s_net.local_id = 0;
-  CleanName(s_net.name, name);
-  s_net.slots[0].peer.present = true;
-  memcpy(s_net.slots[0].peer.name, s_net.name, sizeof s_net.name);
+  s_session_net.mode = kDkc1NetHosting;
+  s_session_net.local_id = 0;
+  CleanName(s_session_net.name, name);
+  s_session_net.slots[0].peer.present = true;
+  memcpy(s_session_net.slots[0].peer.name, s_session_net.name, sizeof s_session_net.name);
   return true;
 }
 
@@ -235,36 +235,36 @@ bool Dkc1NetJoin(const char *address, const char *name, char *error,
     SetError(error, error_size, "cannot find that address");
     return false;
   }
-  memcpy(&s_net.host_addr, found->ai_addr, sizeof s_net.host_addr);
+  memcpy(&s_session_net.host_addr, found->ai_addr, sizeof s_session_net.host_addr);
   freeaddrinfo(found);
-  s_net.host_addr.sin_port = htons((uint16_t)port);
+  s_session_net.host_addr.sin_port = htons((uint16_t)port);
   if (!OpenSocket(0, error, error_size)) return false;
-  s_net.mode = kDkc1NetConnecting;
-  CleanName(s_net.name, name);
+  s_session_net.mode = kDkc1NetConnecting;
+  CleanName(s_session_net.name, name);
   return true;
 }
 
 void Dkc1NetLeave(void) {
-  if (s_net.mode == kDkc1NetOff) return;
+  if (s_session_net.mode == kDkc1NetOff) return;
   uint8_t p[kHeaderSize];
-  Header(p, kPacketBye, s_net.local_id < 0 ? 255 : s_net.local_id);
+  Header(p, kPacketBye, s_session_net.local_id < 0 ? 255 : s_session_net.local_id);
   for (int r = 0; r < kRepeat; r++) Broadcast(p, sizeof p, -1);
   Reset();
 }
 
-Dkc1NetMode Dkc1NetGetMode(void) { return s_net.mode; }
-int Dkc1NetLocalId(void) { return s_net.local_id; }
+Dkc1NetMode Dkc1NetGetMode(void) { return s_session_net.mode; }
+int Dkc1NetLocalId(void) { return s_session_net.local_id; }
 
 const Dkc1NetPeer *Dkc1NetGetPeer(int id) {
-  if (id < 0 || id >= kDkc1NetMaxPlayers || !s_net.slots[id].peer.present) return NULL;
-  return &s_net.slots[id].peer;
+  if (id < 0 || id >= kDkc1NetMaxPlayers || !s_session_net.slots[id].peer.present) return NULL;
+  return &s_session_net.slots[id].peer;
 }
 
 bool Dkc1NetPollEvent(Dkc1NetEvent *event) {
-  if (!s_net.event_count) return false;
-  *event = s_net.events[s_net.event_head];
-  s_net.event_head = (s_net.event_head + 1) % kMaxEvents;
-  s_net.event_count--;
+  if (!s_session_net.event_count) return false;
+  *event = s_session_net.events[s_session_net.event_head];
+  s_session_net.event_head = (s_session_net.event_head + 1) % kMaxEvents;
+  s_session_net.event_count--;
   return true;
 }
 
@@ -276,11 +276,11 @@ static void DropClient(int id, const char *why) {
 }
 
 static void HandleChat(int from, const uint8_t *p, size_t len, const uint8_t *raw, size_t raw_len) {
-  if (len < 2 || from < 0 || from >= kDkc1NetMaxPlayers || from == s_net.local_id) return;
+  if (len < 2 || from < 0 || from >= kDkc1NetMaxPlayers || from == s_session_net.local_id) return;
   /* Every copy is relayed, so a copy lost on the way to the host does not
    * cost the other clients theirs; they drop duplicates themselves. */
-  if (s_net.mode == kDkc1NetHosting) Broadcast(raw, raw_len, from);
-  Slot *s = &s_net.slots[from];
+  if (s_session_net.mode == kDkc1NetHosting) Broadcast(raw, raw_len, from);
+  Slot *s = &s_session_net.slots[from];
   const int seq = Get16(p);
   if (s->last_chat == seq) return;
   s->last_chat = seq;
@@ -291,8 +291,8 @@ static void HandleChat(int from, const uint8_t *p, size_t len, const uint8_t *ra
 }
 
 static void HandleState(int from, const uint8_t *p, size_t len) {
-  if (len < kStatePayload || from < 0 || from >= kDkc1NetMaxPlayers || from == s_net.local_id) return;
-  Dkc1NetPeer *peer = &s_net.slots[from].peer;
+  if (len < kStatePayload || from < 0 || from >= kDkc1NetMaxPlayers || from == s_session_net.local_id) return;
+  Dkc1NetPeer *peer = &s_session_net.slots[from].peer;
   if (!peer->present) return;
   peer->state.entrance = Get16(p);
   peer->state.x = Get16(p + 2);
@@ -308,21 +308,21 @@ static void HostReceive(const struct sockaddr_in *from, const uint8_t *p, size_t
   const int type = p[4];
   int id = -1;
   for (int i = 1; i < kDkc1NetMaxPlayers; i++)
-    if (s_net.slots[i].peer.present && SameAddr(&s_net.slots[i].addr, from)) id = i;
+    if (s_session_net.slots[i].peer.present && SameAddr(&s_session_net.slots[i].addr, from)) id = i;
   if (type == kPacketHello) {
     uint8_t out[kMaxPacket];
     if (id < 0) {
       for (int i = 1; i < kDkc1NetMaxPlayers && id < 0; i++)
-        if (!s_net.slots[i].peer.present) id = i;
+        if (!s_session_net.slots[i].peer.present) id = i;
       if (id < 0) {
-        size_t n = Header(out, kPacketReject, s_net.local_id);
+        size_t n = Header(out, kPacketReject, s_session_net.local_id);
         const char *why = "the game is full";
         memcpy(out + n, why, strlen(why));
         SendTo(from, out, n + strlen(why));
         return;
       }
       ClearSlot(id);
-      Slot *s = &s_net.slots[id];
+      Slot *s = &s_session_net.slots[id];
       s->peer.present = true;
       s->addr = *from;
       char name[kDkc1NetNameMax + 1];
@@ -330,14 +330,14 @@ static void HostReceive(const struct sockaddr_in *from, const uint8_t *p, size_t
       CleanName(s->peer.name, name);
       PushEvent(kDkc1NetEventJoin, id, NULL);
     }
-    size_t n = Header(out, kPacketWelcome, s_net.local_id);
+    size_t n = Header(out, kPacketWelcome, s_session_net.local_id);
     out[n++] = (uint8_t)id;
     SendTo(from, out, n);
     SendRoster();
     return;
   }
   if (id < 0) return; /* not one of ours */
-  s_net.slots[id].silent_frames = 0;
+  s_session_net.slots[id].silent_frames = 0;
   if (type == kPacketState) {
     HandleState(id, p + kHeaderSize, len - kHeaderSize);
     uint8_t out[kMaxPacket];
@@ -355,37 +355,37 @@ static void HostReceive(const struct sockaddr_in *from, const uint8_t *p, size_t
 }
 
 static void ClientReceive(const struct sockaddr_in *from, const uint8_t *p, size_t len) {
-  if (!SameAddr(from, &s_net.host_addr)) return;
-  s_net.silent_frames = 0;
+  if (!SameAddr(from, &s_session_net.host_addr)) return;
+  s_session_net.silent_frames = 0;
   const int type = p[4], sender = p[5];
   const uint8_t *body = p + kHeaderSize;
   const size_t body_len = len - kHeaderSize;
   if (type == kPacketWelcome && body_len >= 1 && body[0] < kDkc1NetMaxPlayers) {
-    if (s_net.mode == kDkc1NetConnecting) {
-      s_net.mode = kDkc1NetConnected;
-      s_net.local_id = body[0];
+    if (s_session_net.mode == kDkc1NetConnecting) {
+      s_session_net.mode = kDkc1NetConnected;
+      s_session_net.local_id = body[0];
       PushEvent(kDkc1NetEventConnected, -1, NULL);
     }
   } else if (type == kPacketReject) {
     char why[kDkc1NetChatMax + 1];
     CleanText(why, sizeof why, body, body_len);
     Close(why[0] ? why : "the host refused");
-  } else if (s_net.mode != kDkc1NetConnected) {
+  } else if (s_session_net.mode != kDkc1NetConnected) {
     return;
   } else if (type == kPacketRoster &&
              body_len >= kDkc1NetMaxPlayers * (1 + kDkc1NetNameMax)) {
     for (int i = 0; i < kDkc1NetMaxPlayers; i++) {
       const uint8_t *e = body + i * (1 + kDkc1NetNameMax);
-      Dkc1NetPeer *peer = &s_net.slots[i].peer;
+      Dkc1NetPeer *peer = &s_session_net.slots[i].peer;
       const bool was = peer->present;
       if (e[0]) {
         char name[kDkc1NetNameMax + 1];
         CleanText(name, sizeof name, e + 1, kDkc1NetNameMax);
         peer->present = true;
         CleanName(peer->name, name);
-        if (!was && i != s_net.local_id) PushEvent(kDkc1NetEventJoin, i, NULL);
+        if (!was && i != s_session_net.local_id) PushEvent(kDkc1NetEventJoin, i, NULL);
       } else if (was) {
-        if (i != s_net.local_id) PushEvent(kDkc1NetEventLeave, i, NULL);
+        if (i != s_session_net.local_id) PushEvent(kDkc1NetEventLeave, i, NULL);
         ClearSlot(i);
       }
     }
@@ -400,48 +400,48 @@ static void ClientReceive(const struct sockaddr_in *from, const uint8_t *p, size
 
 static void Receive(void) {
   uint8_t p[kMaxPacket];
-  for (int budget = 256; budget > 0 && s_net.sock != kNoSocket; budget--) {
+  for (int budget = 256; budget > 0 && s_session_net.sock != kNoSocket; budget--) {
     struct sockaddr_in from;
     socklen_t from_len = sizeof from;
-    const int n = (int)recvfrom(s_net.sock, (char *)p, sizeof p, 0,
+    const int n = (int)recvfrom(s_session_net.sock, (char *)p, sizeof p, 0,
                                 (struct sockaddr *)&from, &from_len);
     if (n <= 0) break;
     if (n < kHeaderSize || memcmp(p, "DKN", 3) != 0 || p[3] != kProtocol) continue;
-    if (s_net.mode == kDkc1NetHosting) HostReceive(&from, p, (size_t)n);
+    if (s_session_net.mode == kDkc1NetHosting) HostReceive(&from, p, (size_t)n);
     else ClientReceive(&from, p, (size_t)n);
   }
 }
 
 void Dkc1NetTick(const Dkc1NetPlayerState *local) {
-  if (s_net.mode == kDkc1NetOff) return;
-  s_net.frames++;
+  if (s_session_net.mode == kDkc1NetOff) return;
+  s_session_net.frames++;
   Receive();
-  if (s_net.mode == kDkc1NetOff) return;
+  if (s_session_net.mode == kDkc1NetOff) return;
   uint8_t p[kMaxPacket];
-  if (s_net.mode == kDkc1NetConnecting) {
-    if (++s_net.silent_frames > kConnectGiveUpFrames) { Close("no answer from the host"); return; }
-    if (s_net.silent_frames % kHelloRetryFrames == 1) {
+  if (s_session_net.mode == kDkc1NetConnecting) {
+    if (++s_session_net.silent_frames > kConnectGiveUpFrames) { Close("no answer from the host"); return; }
+    if (s_session_net.silent_frames % kHelloRetryFrames == 1) {
       size_t n = Header(p, kPacketHello, 255);
-      memcpy(p + n, s_net.name, strlen(s_net.name));
-      SendTo(&s_net.host_addr, p, n + strlen(s_net.name));
+      memcpy(p + n, s_session_net.name, strlen(s_session_net.name));
+      SendTo(&s_session_net.host_addr, p, n + strlen(s_session_net.name));
     }
     return;
   }
-  if (s_net.mode == kDkc1NetConnected && ++s_net.silent_frames > kTimeoutFrames) {
+  if (s_session_net.mode == kDkc1NetConnected && ++s_session_net.silent_frames > kTimeoutFrames) {
     Close("lost the connection to the host");
     return;
   }
-  if (s_net.mode == kDkc1NetHosting) {
+  if (s_session_net.mode == kDkc1NetHosting) {
     for (int i = 1; i < kDkc1NetMaxPlayers; i++)
-      if (s_net.slots[i].peer.present && ++s_net.slots[i].silent_frames > kTimeoutFrames)
+      if (s_session_net.slots[i].peer.present && ++s_session_net.slots[i].silent_frames > kTimeoutFrames)
         DropClient(i, "timed out");
-    if (s_net.frames % kRosterFrames == 0) SendRoster();
+    if (s_session_net.frames % kRosterFrames == 0) SendRoster();
   }
   if (local) {
-    Dkc1NetPeer *me = &s_net.slots[s_net.local_id].peer;
+    Dkc1NetPeer *me = &s_session_net.slots[s_session_net.local_id].peer;
     me->state = *local;
     me->has_state = true;
-    size_t n = Header(p, kPacketState, s_net.local_id);
+    size_t n = Header(p, kPacketState, s_session_net.local_id);
     Put16(p + n, local->entrance);
     Put16(p + n + 2, local->x);
     Put16(p + n + 4, local->y);
@@ -454,10 +454,10 @@ void Dkc1NetTick(const Dkc1NetPlayerState *local) {
 }
 
 bool Dkc1NetSay(const char *text) {
-  if ((s_net.mode != kDkc1NetHosting && s_net.mode != kDkc1NetConnected) || !text) return false;
+  if ((s_session_net.mode != kDkc1NetHosting && s_session_net.mode != kDkc1NetConnected) || !text) return false;
   uint8_t p[kMaxPacket];
-  size_t n = Header(p, kPacketChat, s_net.local_id);
-  Put16(p + n, ++s_net.chat_seq);
+  size_t n = Header(p, kPacketChat, s_session_net.local_id);
+  Put16(p + n, ++s_session_net.chat_seq);
   n += 2;
   size_t len = strlen(text);
   if (len > kDkc1NetChatMax) len = kDkc1NetChatMax;
