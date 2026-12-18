@@ -38,7 +38,7 @@ static Item s_items[100];static int s_item_count;
 typedef struct Field { const char *name,*label,*options;size_t offset;int low,high,page; } Field;
 #define F(n,label,options,lo,hi,page) {#n,label,options,offsetof(Dkc1GraphicsSettings,n),lo,hi,page}
 static const Field fields[]={
- F(display,"Display","Flat|CRT television",0,1,1),
+ F(display,"Display","Flat|CRT television|CRT-Lottes|CRT-Hyllian",0,3,1),
  F(upscaler,"Upscaler","Nearest|Bilinear|Reconstruct|Sharp Bilinear",0,3,1),
  F(screen,"Phosphor colors","Raw|CRT|Composite|Trinitron",0,3,1),
  F(reconstruct_mode,"Reconstruction","Sharp pixels|Dither decoding|Diagonal edges|Level-2 slopes|Level-3 slopes",0,4,1),
@@ -49,7 +49,9 @@ static const Field fields[]={
  F(crt.mask_strength,"Mask strength",NULL,0,100,2),F(crt.glow,"Glow",NULL,0,100,2),
  F(crt.halation,"Halation",NULL,0,100,2),F(crt.curvature,"Curvature",NULL,0,100,2),
  F(window_scale,"Window scale",NULL,1,4,3),F(fullscreen,"Fullscreen","Windowed|Fullscreen",0,1,3),
- F(aspect,"Aspect ratio","4:3|16:10|16:9",0,2,3),F(edge,"Level edge","Reflect|Black bars|Shift|Glide",0,3,3),
+ /* As on Linux: only 4:3 and 16:9 ("-" hides a value), and the level edge
+  * is always black bars, so it is not offered. */
+ F(aspect,"Aspect ratio","4:3|-|16:9",0,2,3),
  F(audio_enabled,"Audio","Muted|Enabled",0,1,3),F(volume,"Volume",NULL,0,100,3),
  F(state_slot,"Save-state slot","Slot 1|Slot 2|Slot 3|Slot 4|Slot 5",0,4,3),F(aquatic_fixes,"Aquatic fixes (restart)","Off|Experimental opt-in",0,1,3)
 };
@@ -84,6 +86,7 @@ void Dkc1MacSaveGraphics(const Dkc1GraphicsSettings *s){
 void Dkc1MacLoadGraphics(Dkc1GraphicsSettings *s){
  Dkc1GraphicsDefault(s);
  for(size_t i=0;i<sizeof fields/sizeof *fields;i++){int *v=(int*)((char*)s+fields[i].offset);*v=ReadInt(L"GraphicsV1",fields[i].name,*v);}
+ if(s->aspect==kDkc1VideoAspect16x10)s->aspect=kDkc1VideoAspect16x9;s->edge=kDkc1EdgeBars;
  const char *v=getenv("DKC1_DISPLAY");if(v)Dkc1CrtDisplayFromName(v,&s->display);
  v=getenv("DKC1_CRT_PRESET");int preset;if(v&&Dkc1CrtPresetFromName(v,&preset))Dkc1CrtSettingsApplyPreset(&s->crt,preset);
  const char *names[]={"nearest","bilinear","reconstruct","sharp-bilinear"};v=getenv("DKC1_UPSCALER");if(v)for(int i=0;i<4;i++)if(!strcmp(v,names[i]))s->upscaler=i;
@@ -154,7 +157,10 @@ char *Dkc1MacChooseMsu1(void){
 }
 Dkc1MacFullscreenScaling Dkc1MacSavedFullscreenScaling(void){return (Dkc1MacFullscreenScaling)ReadInt(L"Host","Scaling",1);}
 void Dkc1MacSetFullscreenScaling(Dkc1MacFullscreenScaling v){WriteInt(L"Host","Scaling",v);}
-Dkc1EdgePolicy Dkc1MacSavedWidescreenEdge(void){return (Dkc1EdgePolicy)ReadInt(L"GraphicsV1","edge",kDkc1EdgeGlide);}
+/* Same as Linux: the wide view follows the cartridge camera like 4:3 and
+ * leaves what lies past a level wall black. The old saved glide default let
+ * planes drift; DKC1_WIDESCREEN_EDGE still overrides this for a run. */
+Dkc1EdgePolicy Dkc1MacSavedWidescreenEdge(void){return kDkc1EdgeBars;}
 void Dkc1MacSetWidescreenEdge(Dkc1EdgePolicy v){WriteInt(L"GraphicsV1","edge",v);}
 
 static void Dark(HWND hwnd){BOOL yes=TRUE;COLORREF color=RGB(28,29,33);DwmSetWindowAttribute(hwnd,20,&yes,sizeof yes);DwmSetWindowAttribute(hwnd,35,&color,sizeof color);}
@@ -201,11 +207,10 @@ void Dkc1MacInstallMenu(void){
  Add(game,kDkc1MacMenuPause,L"Pause / Resume\tF7");Add(game,kDkc1MacMenuStep,L"Step one frame\tF8");
  Add(game,kDkc1MacMenuQuickSave,L"Quick &Save\tF11");Add(game,kDkc1MacMenuQuickLoad,L"Quick &Load\tF12");Add(game,kDkc1MacMenuExportRepro,L"Export repro bundle\tF9");Add(game,kDkc1MacMenuQuit,L"&Quit\tAlt+F4");
  Add(view,kDkc1MacMenuGraphics,L"&Graphics Settings...");Add(view,kDkc1MacMenuFullscreen,L"&Fullscreen\tAlt+Enter");
- HMENU aspect=Sub(view,L"&Aspect ratio");Add(aspect,kDkc1MacMenuAspectNative,L"4:3 (Native)");Add(aspect,kDkc1MacMenuAspect16x10,L"16:10 (308x224)");Add(aspect,kDkc1MacMenuAspect16x9,L"16:9 (342x224)");
+ HMENU aspect=Sub(view,L"&Aspect ratio");Add(aspect,kDkc1MacMenuAspectNative,L"4:3 (Native)\tF10");Add(aspect,kDkc1MacMenuAspect16x9,L"16:9 (342x224)\tF10");
  HMENU scaler=Sub(view,L"&Upscaler");Add(scaler,kDkc1MacMenuFullscreenPixelSharp,L"Nearest");Add(scaler,kDkc1MacMenuFullscreenSmooth,L"Bilinear");Add(scaler,kDkc1MacMenuUpscalerReconstruct,L"Reconstruct");Add(scaler,kDkc1MacMenuFullscreenSharpBilinear,L"Sharp Bilinear");
- HMENU display=Sub(view,L"&Display");Add(display,kDkc1MacMenuDisplayFlat,L"Flat");Add(display,kDkc1MacMenuDisplayCrt,L"CRT television");
+ HMENU display=Sub(view,L"&Display");Add(display,kDkc1MacMenuDisplayFlat,L"Flat");Add(display,kDkc1MacMenuDisplayCrt,L"CRT television");Add(display,kDkc1MacMenuDisplayLottes,L"CRT-Lottes");Add(display,kDkc1MacMenuDisplayHyllian,L"CRT-Hyllian\tShift+F10");
  HMENU colors=Sub(view,L"Phosphor &colors");const wchar_t *colorNames[]={L"Raw",L"CRT",L"Composite",L"Trinitron"};for(int i=0;i<4;i++)Add(colors,kDkc1MacMenuScreenRaw+i,colorNames[i]);
- HMENU edges=Sub(view,L"Level &edge");const wchar_t *edgeNames[]={L"Reflect",L"Black bars",L"Shift",L"Glide"};for(int i=0;i<4;i++)Add(edges,kDkc1MacMenuEdgeReflect+i,edgeNames[i]);
  HMENU layers=Sub(view,L"&Layers");const wchar_t *layerNames[]={L"Composite",L"BG1",L"BG2",L"BG3",L"Sprites"};for(int i=0;i<5;i++)Add(layers,kDkc1MacMenuLayerComposite+i,layerNames[i]);Add(view,kDkc1MacMenuProvenance,L"Provenance\tF1");
  Add(mods,kDkc1MacMenuToggleDixie,L"&Dixie Kong Country");
  Add(music,kDkc1MacMenuChooseMusicPack,L"Choose &MSU-1 music pack...");Add(music,kDkc1MacMenuDisableMusicPack,L"&Disable replacement music");
@@ -218,13 +223,13 @@ void Dkc1WindowsUpdateHapticsMenu(int enabled){
  EnableMenuItem(s_menu,kDkc1MacMenuTestHaptics,MF_BYCOMMAND|(enabled?MF_ENABLED:MF_GRAYED));
 }
 void Dkc1MacUpdateGraphicsMenuState(int display,int upscaler,int screen){
- Check(kDkc1MacMenuDisplayFlat,!display);Check(kDkc1MacMenuDisplayCrt,display);
+ const int displays[]={kDkc1MacMenuDisplayFlat,kDkc1MacMenuDisplayCrt,kDkc1MacMenuDisplayLottes,kDkc1MacMenuDisplayHyllian};for(int i=0;i<4;i++)Check(displays[i],i==display);
  int scalers[]={kDkc1MacMenuFullscreenPixelSharp,kDkc1MacMenuFullscreenSmooth,kDkc1MacMenuUpscalerReconstruct,kDkc1MacMenuFullscreenSharpBilinear};
  for(int i=0;i<4;i++){Check(scalers[i],i==upscaler);Check(kDkc1MacMenuScreenRaw+i,i==screen);}
 }
 void Dkc1MacUpdateMenuState(int paused,int fullscreen,Dkc1MacFullscreenScaling scaling,Dkc1VideoAspect aspect,Dkc1EdgePolicy edge,unsigned char layers,int provenance,int music,int baby,int ready,int dixie){
  (void)scaling;(void)ready;Check(kDkc1MacMenuPause,paused);Check(kDkc1MacMenuFullscreen,fullscreen);(void)baby;Check(kDkc1MacMenuChooseMusicPack,music);Check(kDkc1MacMenuProvenance,provenance);Check(kDkc1MacMenuToggleDixie,dixie);
- for(int i=0;i<3;i++)Check(kDkc1MacMenuAspectNative+i,aspect==i);for(int i=0;i<4;i++)Check(kDkc1MacMenuEdgeReflect+i,edge==i);
+ (void)edge;Check(kDkc1MacMenuAspectNative,aspect==kDkc1VideoAspectNative);Check(kDkc1MacMenuAspect16x9,aspect==kDkc1VideoAspect16x9);
  int masks[]={255,1,2,4,16};for(int i=0;i<5;i++)Check(kDkc1MacMenuLayerComposite+i,layers==masks[i]);
 }
 /* A Win32 menu bar is non-client area and stays drawn on the borderless
@@ -246,7 +251,7 @@ static HWND Child(const char *type,const char *text,int id,int x,int y,int w,int
 static void ChoiceItem(HWND choice,const char *label,int value,int selected){int index=(int)SendMessageA(choice,CB_ADDSTRING,0,(LPARAM)label);SendMessageW(choice,CB_SETITEMDATA,index,value);if(value==selected)SendMessageW(choice,CB_SETCURSEL,index,0);}
 static HWND Choice(int id,int x,int y,int w,const char *options,int low,int high,int selected){
  HWND c=Child("COMBOBOX","",id,x,y,w,240,CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP);
- if(options){char copy[1024];strcpy_s(copy,sizeof copy,options);char *context=NULL,*part=strtok_s(copy,"|",&context);int value=low;while(part){ChoiceItem(c,part,value++,selected);part=strtok_s(NULL,"|",&context);}}
+ if(options){char copy[1024];strcpy_s(copy,sizeof copy,options);char *context=NULL,*part=strtok_s(copy,"|",&context);int value=low;while(part){if(strcmp(part,"-"))ChoiceItem(c,part,value,selected);value++;part=strtok_s(NULL,"|",&context);}}
  else for(int v=low;v<=high;v++){char label[32];snprintf(label,sizeof label,"%d",v);ChoiceItem(c,label,v,selected);}return c;
 }
 static HWND Binding(int id,int x,int y,int w,int pad,int selected){
@@ -361,6 +366,7 @@ int Dkc1WindowsPlatformTest(const char *directory){
   for(size_t i=0;i<sizeof fields/sizeof *fields;i++){
    const Field *f=&fields[i];*(int*)((char*)&expected+f->offset)=sample==0?f->low:sample==1?(f->low+f->high)/2:f->high;
   }
+  if(expected.aspect==kDkc1VideoAspect16x10)expected.aspect=kDkc1VideoAspect16x9;expected.edge=kDkc1EdgeBars;
   Dkc1MacSaveGraphics(&expected);Dkc1MacLoadGraphics(&actual);
   if(memcmp(&expected,&actual,sizeof expected))return 3;
  }
@@ -385,9 +391,10 @@ int Dkc1WindowsPlatformTest(const char *directory){
   for(int i=0;i<4;i++)if(!!(GetMenuState(s_menu,scalers[i],MF_BYCOMMAND)&MF_CHECKED)!=(i==selected))return 7;
   if(!(GetMenuState(s_menu,kDkc1MacMenuScreenRaw+selected,MF_BYCOMMAND)&MF_CHECKED))return 8;
  }
- for(int selected=0;selected<3;selected++){
-  Dkc1MacUpdateMenuState(0,0,1,selected,3,255,0,0,0,0,selected&1);
-  for(int i=0;i<3;i++)if(!!(GetMenuState(s_menu,kDkc1MacMenuAspectNative+i,MF_BYCOMMAND)&MF_CHECKED)!=(i==selected))return 9;
+ for(int selected=0;selected<3;selected+=2){
+  Dkc1MacUpdateMenuState(0,0,1,selected,1,255,0,0,0,0,selected&1);
+  if(!!(GetMenuState(s_menu,kDkc1MacMenuAspectNative,MF_BYCOMMAND)&MF_CHECKED)!=(selected==0))return 9;
+  if(!!(GetMenuState(s_menu,kDkc1MacMenuAspect16x9,MF_BYCOMMAND)&MF_CHECKED)!=(selected==2))return 9;
   if(!!(GetMenuState(s_menu,kDkc1MacMenuToggleDixie,MF_BYCOMMAND)&MF_CHECKED)!=(selected&1))return 14;
  }
  /* Fullscreen must detach the bar without losing the menu or its state. */
@@ -397,7 +404,7 @@ int Dkc1WindowsPlatformTest(const char *directory){
  Dkc1WindowsShowMenuBar(1);if(!Dkc1WindowsMenuBarVisible()||GetMenu(s_window)!=s_menu)return 12;
  if(!(GetMenuState(s_menu,kDkc1MacMenuFullscreen,MF_BYCOMMAND)&MF_CHECKED)||!(GetMenuState(s_menu,kDkc1MacMenuAspect16x9,MF_BYCOMMAND)&MF_CHECKED))return 13;
  Dkc1WindowsDetach();SDL_DestroyWindow(window);
- puts("WINDOWS_PLATFORM_PASS: 23 graphics fields at min/mid/max, controls roundtrip, four dark menus, scaler/color/aspect checkmarks, fullscreen menu bar detach/restore");return 0;
+ printf("WINDOWS_PLATFORM_PASS: %d graphics fields at min/mid/max, controls roundtrip, four dark menus, scaler/color/aspect checkmarks, fullscreen menu bar detach/restore\n",(int)(sizeof fields/sizeof *fields));return 0;
 }
 
 /* Mac display-link entry points are not selected on Windows. */

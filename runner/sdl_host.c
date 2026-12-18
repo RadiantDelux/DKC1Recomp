@@ -2228,14 +2228,18 @@ void Dkc1MacMenuCommand(int command) {
     case kDkc1MacMenuUpscalerReconstruct:
     case kDkc1MacMenuDisplayFlat:
     case kDkc1MacMenuDisplayCrt:
+    case kDkc1MacMenuDisplayLottes:
+    case kDkc1MacMenuDisplayHyllian:
     case kDkc1MacMenuScreenRaw:
     case kDkc1MacMenuScreenCrt:
     case kDkc1MacMenuScreenComposite:
     case kDkc1MacMenuScreenTrinitron: {
       Dkc1GraphicsSettings next=s_graphics;
       if (command==kDkc1MacMenuUpscalerReconstruct) next.upscaler=kDkc1UpscalerReconstruct;
-      else if (command==kDkc1MacMenuDisplayFlat || command==kDkc1MacMenuDisplayCrt)
-        next.display=command==kDkc1MacMenuDisplayCrt;
+      else if (command==kDkc1MacMenuDisplayFlat) next.display=kDkc1DisplayFlat;
+      else if (command==kDkc1MacMenuDisplayCrt) next.display=kDkc1DisplayCrt;
+      else if (command==kDkc1MacMenuDisplayLottes) next.display=kDkc1DisplayLottes;
+      else if (command==kDkc1MacMenuDisplayHyllian) next.display=kDkc1DisplayHyllian;
       else next.screen=command-kDkc1MacMenuScreenRaw;
       Dkc1MacApplyGraphics(&next); return;
     }
