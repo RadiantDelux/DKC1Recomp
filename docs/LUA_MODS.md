@@ -97,6 +97,10 @@ event. Mods run in alphabetical order of id.
 | `HOOK_ON_LIVES_CHANGED` | `new, old` | The lives counter changes |
 | `HOOK_ON_ENEMY_DEFEATED` | `sprite, x, y` | An enemy switches to its defeat animation (stomped, rolled into, trampled…) |
 | `HOOK_ON_BOSS_HIT` | `sprite` | A boss takes a hit |
+| `HOOK_ON_BOSS_DEFEATED` | `level` | The boss of a lair is beaten (followed by `HOOK_ON_LEVEL_COMPLETE`) |
+| `HOOK_ON_NET_JOIN` | `player, name` | Someone joined the online game (player 1-4) |
+| `HOOK_ON_NET_LEAVE` | `player, name` | Someone left or timed out |
+| `HOOK_ON_NET_CHAT` | `player, name, text` | A chat message arrived |
 | `HOOK_ON_CHECKPOINT` | `x` | The checkpoint barrel breaks |
 | `HOOK_ON_ANIMAL_MOUNT` | `animal` | The Kong mounts an animal buddy (`ANIMAL_RAMBI`…) |
 | `HOOK_ON_ANIMAL_DISMOUNT` | `animal` | The Kong leaves the animal buddy (hit, or leaving the level) |
@@ -133,16 +137,28 @@ knocked off Rambi, the Expresso token, the checkpoint, the goal and death.
 Other enemies and the bosses use the same rules with their own animations,
 but have not been tested one by one.
 
-**How a level is recognised.** The world map also has `$0032 = 0`, so that
-alone is not enough: a level is `$0032 = 0` with a level tile map loaded
-(`$00D5 ≠ 0`). From start to exit, a level is a *session*. Bonus rooms
+**How a level is recognised.** A level is any time a level tile map is
+loaded (`$00D5 ≠ 0`); the title, menus and world map run without one.
+`$0032` is the level type, not a "playing" flag: 0 for jungle levels, 1
+Torchlight Trouble, 4 Snow Barrel Blast, 5 Mine Cart Carnage, 6 Tanked Up
+Trouble, 7 Blackout Basement, `$0A` Tree Top Town, `$0C` boss lairs, `$0D`
+Gang-Plank Galleon… (the world map is 1 as well). From start to exit, a level is a *session*. Bonus rooms
 stay inside the same session, which keeps the entrance id it started with.
 The goal and death are read from `$1929` (01 = goal, 03 = Kong lost) only
 with the screen at full brightness, because loading a level also changes
 that value with the screen black. `$1929` is also 01 for a moment when
 mounting an animal buddy, so the goal only counts once the screen starts
 fading with that value set. Death is also recognised by the Kong's defeat
-animation.
+animation. Boss lairs have no goal: their arena controller (sprite `$6C`)
+sets `$1E2B = 1` for a few frames when the boss is beaten, and that ends
+the level as complete.
+
+Verified level detection in Jungle Hijinxs, Torchlight Trouble, Snow
+Barrel Blast, Mine Cart Carnage, Tanked Up Trouble, Croctopus Chase,
+Blackout Basement, Tree Top Town, Very Gnawty's Lair, Boss Dumb Drum and
+Gang-Plank Galleon (level start). Goal and death were verified in Jungle
+Hijinxs, and the boss win in Very Gnawty's Lair; the other levels use the
+same rules but were not played to the end.
 
 ## API
 
@@ -159,7 +175,8 @@ animation.
 | `dkc.entrance_info(id)` | Data for an entrance (`$003E`); without `id`, the current one: `{id, level, kind, world, world_name, name, raw}`. `kind` is `main`, `checkpoint`, `bonus`, `bonus_exit`, `warp`, `map`, `shop` or `other` |
 | `dkc.area()` | Current entrance (`$003E`); changes in bonus rooms |
 | `dkc.level_frames()` | Frames played in the current level |
-| `dkc.game_mode()` | Raw `$0032` value (0 = playing) |
+| `dkc.game_mode()` | Raw `$0032` value: the level type (0 jungle, `$0C` boss lair…) |
+| `dkc.warp_next(entrance)` | The next level you enter from the world map loads this entrance instead (main or checkpoint entrance of a level, from `dkc.levels()`); `nil` cancels. Returns `true` or `nil, reason` |
 | `dkc.sprite_name(id)` | Name of an actor type (`"Gnawty"`, `"Rambi"`…); `dkc.actor` tables also carry `name` |
 | `dkc.riding()` | The animal buddy being ridden (`ANIMAL_RAMBI`…), or `nil` |
 | `dkc.animal_tokens()` | `{rambi, expresso, winky, enguarde}` with each one's tokens |
@@ -214,11 +231,63 @@ Limits:
   returns `nil, "no free actor slot"`.
 - It is not remembered in the level lists: once it leaves the camera, it
   is gone for good.
+- **Bosses** are not in the level lists by name: each lair places one arena
+  controller (sprite `$6C`, listed as `MinigameController`) that creates
+  the boss (`$70`, `CurrentWorldBoss`). It can be spawned
+  (`dkc.spawn(0x6C, x, y, 0xF841)` makes Very Gnawty), but a boss only
+  works in its own lair: its code uses the arena's fixed coordinates (Very
+  Gnawty only counts a stomp above `y = $13F`). Elsewhere it appears and
+  hurts the Kong but cannot be beaten. For a real fight, use
+  `dkc.warp_next` (or `/warp`) to enter the lair.
 - Verified in Jungle Hijinxs, in 4:3 and widescreen, with Gnawty,
   Kritter, Klaptrap and Zinger: they show, move and hurt the Kong. Gnawty
   and Kritter were also checked to be defeated by stomping and to despawn
   off camera. Bosses, animal buddies, barrels and special objects are
   untested and may not work away from their usual place.
+
+### `net` — online play
+
+Up to four players see each other's Kong as a **ghost**: each one plays
+their own game, and the others are drawn semi-transparent, with their name,
+when they are in the same level area. Ghosts never touch the game: they
+cannot be hit, carried or stood on, and nothing is synchronised except
+where each Kong is, its pose and the chat.
+
+| Function | Description |
+|---|---|
+| `net.host([port])` | Starts a game others can join (UDP, default 27615). Returns `true` or `nil, reason` |
+| `net.join(address)` | Joins `address` or `address:port` (a name or an IPv4 address) |
+| `net.leave()` | Leaves (the host leaving ends the game for everyone) |
+| `net.say(text)` | Sends a chat message (95 characters) to everyone; `false` if offline |
+| `net.status()` | `"off"`, `"hosting"`, `"connecting"` or `"connected"` |
+| `net.id()` | Your player number (1-4), or `nil` |
+| `net.name()` / `net.set_name(name)` | Your name (15 printable ASCII characters), sent when you host or join |
+| `net.players()` | List of `{id, name, me, in_level, level, area, x, y, kong}` |
+
+How it works:
+
+- The host is the only one who needs a reachable port: over the internet,
+  forward that **UDP** port on the router to the host's computer. Clients
+  send to the host and the host relays to everyone else.
+- Every player sends their state once per frame (17 bytes). The host
+  drops a player after 10 seconds without packets, and a client gives up
+  after 10 seconds without an answer.
+- Chat messages are sent three times and duplicates are dropped, so a
+  lost packet rarely loses a message; there is no other retransmission.
+- Ghost art comes straight from the ROM: the pose pointer table at
+  `$BB:CC9C` (indexed by `$0D11`), with Donkey's palette at `$F9:B785`
+  and Diddy's at `$FC:8440`, matched byte for byte against CGRAM.
+- The position uses the `dkc.world_to_screen` mapping, so it shares its
+  limits: it was checked in Jungle Hijinxs and Very Gnawty's Lair.
+- There is no encryption or authentication; play with people you trust.
+  Packets are checked for size and type, and names and chat are limited to
+  printable ASCII.
+
+Environment variables (desktop and headless): `DKC1_NET_HOST=<port>`
+(`1` means the default port) or `DKC1_NET_JOIN=<address[:port]>` start a
+session at launch, `DKC1_NET_NAME` sets the name. The debug option
+`DKC1_NET_SELF_GHOST=N` draws your own Kong as a ghost N pixels to the
+right, to check the ghost art against the real sprite.
 
 ### `memory` — WRAM
 
@@ -338,7 +407,8 @@ the mod loads, the function gets the saved value once.
 | `hud-info` | HUD with options (checkbox and sliders) |
 | `level-timer` | Goal and death, saving records, a PNG image and a menu button |
 | `stats` | Enemy, animal buddy and token events; on-screen counter and `/stats` |
-| `commands` | Console commands (`/lives`, `/bananas`, `/letters`, `/info`, `/enemy`) |
+| `commands` | Console commands (`/lives`, `/bananas`, `/letters`, `/info`, `/enemy`, `/warp`) |
+| `online` | Online play from the console: `/host`, `/join`, `/say`, `/players`, `/name`, `/leave` |
 | `infinite-lives.lua` | Single-file mod that writes memory |
 | `moon-jump.lua` | Reading the controller and moving the player (`set_actor`) |
 | `night-mode` | Tinting the palette with `ppu` |
@@ -352,8 +422,13 @@ DKC1 disassembly (`tools/data/dkc1_entrances.txt`);
 
 What coopdx has that is missing here, and why:
 
-- **Online play.** coopdx syncs objects and players with the port's own
-  code; here the game is the recompiled ROM as is, with no network model.
+- **Shared online play.** coopdx syncs objects and players with the
+  port's own code. Here every player runs their own game and the others
+  are ghosts: DKC1 only has one active Kong and reads two controllers, so
+  Kongs that touch each other, enemies and items would need a different
+  game engine.
+- **Warping anywhere.** `dkc.warp_next` only redirects the next level
+  picked on the world map; it cannot leave a level that is running.
 - **Custom object behaviour** (`hook_behavior`). Existing actors can be
   read and changed (`dkc.actors`, `dkc.set_actor`) and level objects can
   be spawned (`dkc.spawn`), but their behaviour is the game's own.

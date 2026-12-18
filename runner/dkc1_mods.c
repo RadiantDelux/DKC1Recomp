@@ -5,6 +5,8 @@
 #include "dkc1_mods.h"
 
 #include "dkc1_mod_font.h"
+#include "dkc1_ghost.h"
+#include "dkc1_net.h"
 #include "dkc1_spawn.h"
 #include "dkc1_video.h"
 
@@ -131,6 +133,10 @@ typedef enum Hook {
   kHookAnimalToken,
   kHookActorSpawn,
   kHookActorDespawn,
+  kHookBossDefeated,
+  kHookNetJoin,
+  kHookNetLeave,
+  kHookNetChat,
   kHookCount
 } Hook;
 
@@ -142,7 +148,8 @@ static const char *const kHookNames[kHookCount] = {
   "HOOK_ON_LEVEL_COMPLETE", "HOOK_ON_AREA_CHANGE", "HOOK_ON_STATE_SAVE",
   "HOOK_ON_ENEMY_DEFEATED", "HOOK_ON_BOSS_HIT", "HOOK_ON_CHECKPOINT",
   "HOOK_ON_ANIMAL_MOUNT", "HOOK_ON_ANIMAL_DISMOUNT", "HOOK_ON_ANIMAL_TOKEN",
-  "HOOK_ON_ACTOR_SPAWN", "HOOK_ON_ACTOR_DESPAWN",
+  "HOOK_ON_ACTOR_SPAWN", "HOOK_ON_ACTOR_DESPAWN", "HOOK_ON_BOSS_DEFEATED",
+  "HOOK_ON_NET_JOIN", "HOOK_ON_NET_LEAVE", "HOOK_ON_NET_CHAT",
 };
 
 typedef enum OptionKind { kOptCheckbox, kOptSlider, kOptButton } OptionKind;
@@ -216,7 +223,9 @@ typedef struct GameSnapshot {
   uint8_t brightness; /* $051A low nibble, 15 = full */
   uint16_t player_anim;
   uint8_t tokens[4];  /* $0571..$0574: Winky, Expresso, Rambi, Enguarde */
-  bool in_level;      /* $0032 == 0 and a level tile map ($00D5) loaded */
+  bool in_level;      /* a level tile map ($00D5) is loaded */
+  uint16_t level_type; /* $0032: 0 jungle … $0C boss lair, $0D Gang-Plank Galleon */
+  uint16_t boss_result; /* $1E2B: the arena controller sets 1 when the boss falls */
   bool visible;       /* full brightness, no forced blank */
 } GameSnapshot;
 
@@ -724,6 +733,8 @@ static void UnloadAll(void) {
   s_mod_count = 0;
 }
 
+static void NetStartFromEnvironment(void);
+
 void Dkc1ModsInit(const Dkc1ModsConfig *config) {
   if (s_initialized) Dkc1ModsShutdown();
   memset(&s_config, 0, sizeof s_config);
@@ -738,14 +749,18 @@ void Dkc1ModsInit(const Dkc1ModsConfig *config) {
   CopyString(s_override, sizeof s_override, s_config.enable_override);
   if (s_user_dir[0] && s_config.mod_dir_count > 0) MakeDir(s_dirs[0]);
   s_initialized = true;
+  Dkc1GhostSetRom(s_config.rom, s_config.rom_size);
   LoadAll();
   int enabled = Dkc1ModsEnabledCount();
   fprintf(stderr, "[mods] %d found, %d enabled\n", s_mod_count, enabled);
+  NetStartFromEnvironment();
 }
 
 static void ConsoleShutdown(void);
 
 void Dkc1ModsShutdown(void) {
+  Dkc1NetLeave();
+  Dkc1GhostFree();
   ConsoleShutdown();
   UnloadAll();
   s_initialized = false;
@@ -842,7 +857,12 @@ static int PlayerSlot(void);
 static GameSnapshot TakeSnapshot(void) {
   GameSnapshot s;
   s.valid = true;
-  s.in_level = Read16(0x0032) == 0 && g_ram[0x00d5] != 0;
+  /* $0032 is the level type (0 jungle, 1 Torchlight Trouble, 5 mine cart,
+   * $0C boss lair, $0D Gangplank Galleon…), not a "playing" flag; the
+   * title, menus and world map all run with no level tile map. */
+  s.in_level = g_ram[0x00d5] != 0;
+  s.level_type = Read16(0x0032);
+  s.boss_result = Read16(0x1e2b);
   s.end_state = g_ram[0x1929];
   s.brightness = g_ram[0x051a] & 0x0f;
   {
@@ -889,6 +909,21 @@ static void EndSession(void) {
   FireInts(kHookLevelExit, 2, s_session.level, s_session.reason);
 }
 
+/* dkc.warp_next: the next level picked on the world map loads this entrance
+ * instead. The map keeps the chosen level's entrance in $003E and the game
+ * reads it once the screen has faded out, so it is swapped as the fade
+ * starts. Only entrances of levels (main or checkpoint) are swapped. */
+static uint16_t s_warp_next;
+
+static void ApplyWarp(const GameSnapshot *now, const GameSnapshot *was) {
+  if (!s_warp_next || now->in_level || !was || was->in_level) return;
+  if (!(was->brightness == 15 && now->brightness < 15)) return;
+  const EntranceInfo *e = FindEntrance(now->entrance);
+  if (!e || (strcmp(e->kind, "main") != 0 && strcmp(e->kind, "checkpoint") != 0)) return;
+  Write16(0x003e, s_warp_next);
+  s_warp_next = 0;
+}
+
 static void UpdateSession(const GameSnapshot *now, const GameSnapshot *was) {
   if (now->in_level) { s_session.in_frames++; s_session.out_frames = 0; }
   else { s_session.out_frames++; s_session.in_frames = 0; }
@@ -922,7 +957,16 @@ static void UpdateSession(const GameSnapshot *now, const GameSnapshot *was) {
       if (now->end_state != 0x01) s_session.goal_pending = false;
       const bool dead_anim = (now->player_anim == 0x10 || now->player_anim == 0x78) &&
                              now->player_anim != was->player_anim;
-      if (s_session.goal_pending && now->brightness < 15) {
+      /* A boss lair has no goal: its arena controller (sprite $6C) sets
+       * $1E2B = 1 for a few frames when the boss is beaten. */
+      const bool boss_beaten = (now->level_type == 0x0c || now->level_type == 0x0d) &&
+                               now->boss_result == 1 && was->boss_result != 1;
+      if (boss_beaten) {
+        s_session.goal_pending = false;
+        s_session.reason = kLevelExitComplete;
+        FireInts(kHookBossDefeated, 1, s_session.level, 0);
+        FireInts(kHookLevelComplete, 1, s_session.level, 0);
+      } else if (s_session.goal_pending && now->brightness < 15) {
         s_session.goal_pending = false;
         s_session.reason = kLevelExitComplete;
         FireInts(kHookLevelComplete, 1, s_session.level, 0);
@@ -1039,8 +1083,11 @@ static void ActorEvents(const GameSnapshot *now, const GameSnapshot *was) {
 
 static void WatchMods(void);
 
+static void NetService(bool fresh);
+
 void Dkc1ModsAfterFrame(void) {
   if (s_initialized) WatchMods();
+  if (s_initialized) NetService(true);
   if (!s_initialized || Dkc1ModsEnabledCount() == 0) {
     s_prev.valid = false;
     s_session.active = false;
@@ -1049,6 +1096,7 @@ void Dkc1ModsAfterFrame(void) {
   /* Read the game before any mod runs, so a mod that rewrites a counter
    * (infinite lives) cannot hide the change from the events. */
   const GameSnapshot now = TakeSnapshot();
+  ApplyWarp(&now, s_prev.valid ? &s_prev : NULL);
   UpdateSession(&now, s_prev.valid ? &s_prev : NULL);
   ActorEvents(&now, s_prev.valid ? &s_prev : NULL);
   if (s_prev.valid) {
@@ -1504,8 +1552,7 @@ static int L_Level(lua_State *L) {
 }
 static int L_Area(lua_State *L) { lua_pushinteger(L, Read16(0x003e)); return 1; }
 static int L_InLevel(lua_State *L) {
-  lua_pushboolean(L, s_session.active && Read16(0x0032) == 0 &&
-                         g_ram[0x00d5] != 0);
+  lua_pushboolean(L, s_session.active && g_ram[0x00d5] != 0);
   return 1;
 }
 static int L_LevelFrames(lua_State *L) {
@@ -1563,6 +1610,25 @@ static int L_Levels(lua_State *L) {
       PushEntrance(L, e);
       lua_rawseti(L, -2, ++n);
     }
+  return 1;
+}
+
+/* dkc.warp_next(entrance | nil) -> true | nil, reason */
+static int L_WarpNext(lua_State *L) {
+  if (lua_isnoneornil(L, 1)) {
+    s_warp_next = 0;
+    lua_pushboolean(L, 1);
+    return 1;
+  }
+  const lua_Integer id = luaL_checkinteger(L, 1);
+  const EntranceInfo *e = id >= 0 && id <= 0xffff ? FindEntrance((unsigned)id) : NULL;
+  if (!e || (strcmp(e->kind, "main") != 0 && strcmp(e->kind, "checkpoint") != 0)) {
+    lua_pushnil(L);
+    lua_pushstring(L, "not the main or checkpoint entrance of a level");
+    return 2;
+  }
+  s_warp_next = (uint16_t)id;
+  lua_pushboolean(L, 1);
   return 1;
 }
 
@@ -1653,7 +1719,7 @@ static int L_Spawn(lua_State *L) {
   const char *why = NULL;
   if (sprite < 0) why = "unknown sprite";
   else if (!init) why = "no level places that sprite";
-  else if (!s_session.active || !g_ram[0x00d5] || Read16(0x0032) != 0) why = "not in a level";
+  else if (!s_session.active || !g_ram[0x00d5]) why = "not in a level";
   else if (x < 0 || x > 0xffff || y < -0x8000 || y > 0xffff) why = "position out of range";
   if (!why) {
     const int slot = Dkc1SpawnActor(init, (uint16_t)x, (uint16_t)y);
@@ -1986,6 +2052,229 @@ static void SetFuncs(lua_State *L, const char *table, const luaL_Reg *funcs) {
 
 static void RegisterExtraApi(lua_State *L);
 
+/* ------------------------------------------------------------------------ */
+/* Online ghosts (dkc1_net.c carries the packets, dkc1_ghost.c the art)      */
+
+static char s_net_name[kDkc1NetNameMax + 1] = "Player";
+static Dkc1NetPlayerState s_net_local;
+/* DKC1_NET_SELF_GHOST=N: draws our own Kong as a ghost N pixels to the
+ * right, to check the ghost art against the real sprite. */
+static bool s_self_ghost;
+static int s_self_ghost_dx;
+static const uint32_t kGhostColors[kDkc1NetMaxPlayers] = {
+  0xffd040, 0x50c8ff, 0x70ff70, 0xff80d0};
+
+static void NetLocalState(Dkc1NetPlayerState *st) {
+  memset(st, 0, sizeof *st);
+  st->entrance = Read16(0x003e);
+  const int slot = g_ram[0x00d5] ? PlayerSlot() : -1;
+  if (slot < 0) return;
+  st->in_level = 1;
+  st->x = Read16(0x0b19 + (uint32_t)slot);
+  st->y = Read16(0x0bc1 + (uint32_t)slot);
+  st->pose = Read16(0x0d11 + (uint32_t)slot);
+  st->facing_left = (Read16(0x0c69 + (uint32_t)slot) & 0x4000) != 0;
+  st->kong = (uint8_t)Read16(0x0d45 + (uint32_t)slot);
+}
+
+typedef struct NetCall { int id; const char *name, *text; } NetCall;
+static int PushNetCall(lua_State *L, const void *ctx) {
+  const NetCall *c = ctx;
+  lua_pushinteger(L, c->id + 1); /* players are numbered 1..4, as in net.players() */
+  lua_pushstring(L, c->name);
+  if (!c->text) return 2;
+  lua_pushstring(L, c->text);
+  return 3;
+}
+
+static void NetEvents(void) {
+  Dkc1NetEvent e;
+  char note[160];
+  while (Dkc1NetPollEvent(&e)) {
+    const NetCall call = {e.player, e.name, e.type == kDkc1NetEventChat ? e.text : NULL};
+    switch (e.type) {
+    case kDkc1NetEventJoin:
+      snprintf(note, sizeof note, "%s joined", e.name);
+      Dkc1ModsNotify(note);
+      Fire(kHookNetJoin, PushNetCall, &call);
+      break;
+    case kDkc1NetEventLeave:
+      snprintf(note, sizeof note, "%s left", e.name);
+      Dkc1ModsNotify(note);
+      Fire(kHookNetLeave, PushNetCall, &call);
+      break;
+    case kDkc1NetEventChat:
+      snprintf(note, sizeof note, "%s: %s", e.name, e.text);
+      Dkc1ModsNotify(note);
+      fprintf(stderr, "[net] %s\n", note);
+      Fire(kHookNetChat, PushNetCall, &call);
+      break;
+    case kDkc1NetEventConnected:
+      snprintf(note, sizeof note, "Online: joined as player %d", Dkc1NetLocalId() + 1);
+      Dkc1ModsNotify(note);
+      fprintf(stderr, "[net] %s\n", note);
+      break;
+    case kDkc1NetEventClosed:
+      snprintf(note, sizeof note, "Online: %s", e.text);
+      Dkc1ModsNotify(note);
+      fprintf(stderr, "[net] %s\n", note);
+      break;
+    }
+  }
+}
+
+static void NetService(bool fresh) {
+  if (fresh) NetLocalState(&s_net_local);
+  Dkc1NetTick(&s_net_local);
+  NetEvents();
+}
+
+static bool GhostScreen(const Dkc1NetPlayerState *st, int *sx, int *sy) {
+  if (!st->in_level || !s_net_local.in_level || st->entrance != s_net_local.entrance)
+    return false;
+  /* The same mapping as dkc.world_to_screen. */
+  *sx = st->x - Read16(0x088b) + (Dkc1VideoWidth() - 256) / 2;
+  *sy = 510 - st->y - (int16_t)Read16(0x0895);
+  return true;
+}
+
+static bool GhostsVisible(void) {
+  int sx, sy;
+  if (s_self_ghost && s_net_local.in_level) return true;
+  for (int i = 0; i < kDkc1NetMaxPlayers; i++) {
+    const Dkc1NetPeer *p = Dkc1NetGetPeer(i);
+    if (p && i != Dkc1NetLocalId() && p->has_state && GhostScreen(&p->state, &sx, &sy))
+      return true;
+  }
+  return false;
+}
+
+static void DrawGhost(const Dkc1NetPlayerState *st, const char *name, uint32_t color, int dx) {
+  int sx, sy, x0, y0, x1, y1;
+  if (!GhostScreen(st, &sx, &sy)) return;
+  sx += dx;
+  if (sx < -128 || sx > s_canvas.w + 128 || sy < -128 || sy > s_canvas.h + 160) return;
+  Dkc1GhostDraw(s_canvas.px, s_canvas.pitch, s_canvas.w, s_canvas.h, sx, sy,
+                st->pose, st->facing_left, st->kong, 176);
+  if (!name || !Dkc1GhostBounds(st->pose, &x0, &y0, &x1, &y1)) return;
+  const int tw = TextWidth(name, 1);
+  DrawText(name, sx - tw / 2 + 1, sy + y0 - 9, 0x80000000u, 1);
+  DrawText(name, sx - tw / 2, sy + y0 - 10, color, 1);
+}
+
+static void DrawGhosts(void) {
+  if (s_self_ghost) DrawGhost(&s_net_local, "me", 0xffffff, s_self_ghost_dx);
+  for (int i = 0; i < kDkc1NetMaxPlayers; i++) {
+    const Dkc1NetPeer *p = Dkc1NetGetPeer(i);
+    if (p && i != Dkc1NetLocalId() && p->has_state)
+      DrawGhost(&p->state, p->name, kGhostColors[i], 0);
+  }
+}
+
+static void NetStartFromEnvironment(void) {
+  const char *name = getenv("DKC1_NET_NAME");
+  if (name && *name) CopyString(s_net_name, sizeof s_net_name, name);
+  const char *self = getenv("DKC1_NET_SELF_GHOST");
+  s_self_ghost = self && atoi(self) != 0;
+  s_self_ghost_dx = self ? atoi(self) : 0;
+  char error[96] = "";
+  const char *host = getenv("DKC1_NET_HOST");
+  const char *join = getenv("DKC1_NET_JOIN");
+  if (host && *host) {
+    const int port = atoi(host) > 1 ? atoi(host) : kDkc1NetDefaultPort;
+    if (Dkc1NetHost(port, s_net_name, error, sizeof error))
+      fprintf(stderr, "[net] hosting on UDP port %d\n", port);
+    else
+      fprintf(stderr, "[net] cannot host: %s\n", error);
+  } else if (join && *join) {
+    if (!Dkc1NetJoin(join, s_net_name, error, sizeof error))
+      fprintf(stderr, "[net] cannot join: %s\n", error);
+  }
+}
+
+/* net.host([port]) / net.join(address) -> true | nil, reason */
+static int L_NetHost(lua_State *L) {
+  const lua_Integer port = luaL_optinteger(L, 1, kDkc1NetDefaultPort);
+  char error[96];
+  if (!Dkc1NetHost((int)port, s_net_name, error, sizeof error)) {
+    lua_pushnil(L);
+    lua_pushstring(L, error);
+    return 2;
+  }
+  lua_pushboolean(L, 1);
+  return 1;
+}
+static int L_NetJoin(lua_State *L) {
+  char error[96];
+  if (!Dkc1NetJoin(luaL_checkstring(L, 1), s_net_name, error, sizeof error)) {
+    lua_pushnil(L);
+    lua_pushstring(L, error);
+    return 2;
+  }
+  lua_pushboolean(L, 1);
+  return 1;
+}
+static int L_NetLeave(lua_State *L) { (void)L; Dkc1NetLeave(); return 0; }
+static int L_NetSay(lua_State *L) {
+  const char *text = luaL_checkstring(L, 1);
+  const bool ok = Dkc1NetSay(text);
+  if (ok) {
+    char note[160];
+    snprintf(note, sizeof note, "%s: %s", s_net_name, text);
+    Dkc1ModsNotify(note);
+  }
+  lua_pushboolean(L, ok);
+  return 1;
+}
+static int L_NetStatus(lua_State *L) {
+  static const char *const kNames[] = {"off", "hosting", "connecting", "connected"};
+  lua_pushstring(L, kNames[Dkc1NetGetMode()]);
+  return 1;
+}
+static int L_NetId(lua_State *L) {
+  const int id = Dkc1NetLocalId();
+  if (id < 0) lua_pushnil(L);
+  else lua_pushinteger(L, id + 1);
+  return 1;
+}
+static int L_NetName(lua_State *L) { lua_pushstring(L, s_net_name); return 1; }
+static int L_NetSetName(lua_State *L) {
+  const char *name = luaL_checkstring(L, 1);
+  char clean[kDkc1NetNameMax + 1];
+  size_t n = 0;
+  for (; *name && n < kDkc1NetNameMax; name++)
+    if ((unsigned char)*name >= 32 && (unsigned char)*name < 127) clean[n++] = *name;
+  clean[n] = 0;
+  luaL_argcheck(L, n > 0, 1, "empty name");
+  CopyString(s_net_name, sizeof s_net_name, clean);
+  return 0;
+}
+static int L_NetPlayers(lua_State *L) {
+  lua_newtable(L);
+  int n = 0;
+  for (int i = 0; i < kDkc1NetMaxPlayers; i++) {
+    const Dkc1NetPeer *p = Dkc1NetGetPeer(i);
+    if (!p) continue;
+    const bool me = i == Dkc1NetLocalId();
+    const Dkc1NetPlayerState *st = me ? &s_net_local : &p->state;
+    lua_newtable(L);
+    lua_pushinteger(L, i + 1); lua_setfield(L, -2, "id");
+    lua_pushstring(L, p->name); lua_setfield(L, -2, "name");
+    lua_pushboolean(L, me); lua_setfield(L, -2, "me");
+    const bool known = me || p->has_state;
+    lua_pushboolean(L, known && st->in_level); lua_setfield(L, -2, "in_level");
+    if (known && st->in_level) {
+      lua_pushinteger(L, LevelOf(st->entrance)); lua_setfield(L, -2, "level");
+      lua_pushinteger(L, st->entrance); lua_setfield(L, -2, "area");
+      lua_pushinteger(L, st->x); lua_setfield(L, -2, "x");
+      lua_pushinteger(L, st->y); lua_setfield(L, -2, "y");
+      lua_pushinteger(L, st->kong); lua_setfield(L, -2, "kong");
+    }
+    lua_rawseti(L, -2, ++n);
+  }
+  return 1;
+}
+
 static void RegisterApi(lua_State *L) {
   static const luaL_Reg kLibs[] = {
     {LUA_GNAME, luaopen_base},       {LUA_TABLIBNAME, luaopen_table},
@@ -2067,13 +2356,19 @@ static void RegisterApi(lua_State *L) {
     {"entrance_info", L_EntranceInfo}, {"level_name", L_LevelName},
     {"levels", L_Levels},     {"level_start", L_LevelStart},
     {"sprite_name", L_SpriteName}, {"riding", L_Riding},
-    {"spawn", L_Spawn},       {"spawnable", L_Spawnable},
+    {"spawn", L_Spawn},       {"warp_next", L_WarpNext},       {"spawnable", L_Spawnable},
     {"animal_tokens", L_AnimalTokens},
     {"in_level", L_InLevel},  {"game_mode", L_GameMode},
     {"actor", L_Actor},       {"actors", L_Actors},
     {"player", L_Player},     {"set_actor", L_SetActor},
     {"world_to_screen", L_WorldToScreen}, {NULL, NULL}};
   SetFuncs(L, "dkc", kDkc);
+  static const luaL_Reg kNet[] = {
+    {"host", L_NetHost},     {"join", L_NetJoin},       {"leave", L_NetLeave},
+    {"say", L_NetSay},       {"status", L_NetStatus},   {"id", L_NetId},
+    {"name", L_NetName},     {"set_name", L_NetSetName}, {"players", L_NetPlayers},
+    {NULL, NULL}};
+  SetFuncs(L, "net", kNet);
 
   lua_getglobal(L, "dkc");
   lua_newtable(L);
@@ -2358,8 +2653,11 @@ static void DrawMenu(void) {
 static bool ConsoleVisible(void);
 static void DrawConsole(void);
 
+static bool GhostsVisible(void);
+static void DrawGhosts(void);
+
 static bool OverlayNeeded(void) {
-  if (s_menu.open || ConsoleVisible()) return true;
+  if (s_menu.open || ConsoleVisible() || GhostsVisible()) return true;
   for (int i = 0; i < kMaxNotes; i++)
     if (s_notes[i].frames > 0) return true;
   for (int i = 0; i < s_mod_count; i++)
@@ -2385,6 +2683,7 @@ static void DrawNotes(void) {
 
 static void DrawEverything(bool advance_notes) {
   s_canvas.active = true;
+  DrawGhosts();
   for (int i = 0; i < s_mod_count; i++) {
     Mod *m = &s_mods[i];
     for (int h = 0; m->L && h < m->hook_count[kHookHudRender]; h++) {
@@ -2424,6 +2723,7 @@ void Dkc1ModsDrawOverlay(void) {
 }
 
 void Dkc1ModsRedrawOverlay(void) {
+  if (s_initialized) NetService(false); /* paused: keep the session alive */
   if (!s_initialized || !BindCanvas()) return;
   if (!s_clean_valid || s_clean_w != s_canvas.w) {
     /* First paused frame: the buffer still holds a clean game image. */

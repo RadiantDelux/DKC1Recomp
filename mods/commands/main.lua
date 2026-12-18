@@ -1,7 +1,7 @@
 -- name: Console commands
--- description: Adds /lives, /bananas, /letters, /info and /enemy to the mods console (the key left of 1).
+-- description: Adds /lives, /bananas, /letters, /info, /enemy and /warp to the mods console (the key left of 1).
 -- author: DKC1Recomp
--- version: 1.2
+-- version: 1.3
 
 local function number(arg, lo, hi)
   local n = tonumber(arg)
@@ -54,5 +54,25 @@ hook_chat_command("enemy", "<name>  spawns an enemy ahead (no name: list)", func
   local ahead = (p.flags & 0x4000) ~= 0 and -60 or 60
   local slot, err = dkc.spawn(arg, p.x + ahead, p.y)
   print(slot and ("Spawned in slot " .. slot) or ("Could not spawn: " .. err))
+  return true
+end)
+
+hook_chat_command("warp", "<level>  the next level you enter from the map loads this one instead", function(arg)
+  if not arg or arg == "" then
+    local names = {}
+    for _, l in ipairs(dkc.levels()) do names[#names + 1] = l.name end
+    print(table.concat(names, ", "))
+    return true
+  end
+  local wanted = arg:lower()
+  local id = tonumber(arg)
+  if not id then
+    for _, l in ipairs(dkc.levels()) do
+      if l.name:lower():find(wanted, 1, true) then id = l.id break end
+    end
+  end
+  if not id then print("No level matches '" .. arg .. "'") return true end
+  local ok, err = dkc.warp_next(id)
+  print(ok and ("Next level from the map: " .. (dkc.level_name(id) or id)) or ("Cannot warp: " .. err))
   return true
 end)
