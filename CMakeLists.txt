@@ -162,7 +162,8 @@ endif()
 function(dkc1_enable_lua_mods target)
     if(DKC1_LUA_MODS)
         target_sources(${target} PRIVATE runner/dkc1_mods.c runner/dkc1_mods_vorbis.c
-            runner/dkc1_spawn.c runner/dkc1_net.c runner/dkc1_ghost.c)
+            runner/dkc1_spawn.c runner/dkc1_net.c runner/dkc1_ghost.c
+            runner/dkc1_game_font.c)
         if(WIN32)
             target_link_libraries(${target} PRIVATE ws2_32)
         endif()

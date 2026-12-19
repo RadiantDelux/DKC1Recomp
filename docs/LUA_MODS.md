@@ -348,8 +348,18 @@ Colours: `0xRRGGBB` is opaque. For transparency, build the colour with
 | `hud.width()`, `hud.height()` | Canvas size |
 | `hud.rect(x, y, w, h, color)` / `hud.rect_outline(...)` | Filled rectangle or just its outline |
 | `hud.pixel(x, y, color)` | One pixel |
-| `hud.text(text, x, y, color, scale, shadow)` | Text in a 6×10 font (Latin-1, accents included); `\n` breaks lines; returns the width |
+| `hud.text(text, x, y, color, scale, shadow)` | Text in the game's font (see below); `\n` breaks lines (10 px per line); returns the width |
 | `hud.measure(text, scale)` | `width, height` of the text |
+| `hud.font([name])` | `"game"` (default) or `"classic"`: the font this mod's `hud.text` uses; returns the one in use |
+
+Text uses the game's own outlined font, the one the world map writes level
+names in. It is read from your ROM at start-up (nothing from the game is in
+the repository): `color` is the fill and the outline is black, glyphs are
+proportional, and Latin-1 accents (á, ñ, ü, ç, ¡, ¿…) are composed from it.
+The ASCII signs the game does not have (`` [ ] { } | \ ^ _ ` ~ # ``) are drawn
+in the same style. The mods menu, console and notices use it too.
+`hud.font("classic")` switches that mod's text to the plain 6×10 font
+(X11 misc-fixed), which is also the fallback if the font cannot be read.
 | `hud.load_image("file.png")` | Loads a PNG from the mod folder (up to 1024×1024); returns an id |
 | `hud.image(id, x, y, scale, flip)` | Draws the image |
 | `hud.image_size(id)` | `width, height` of the image |

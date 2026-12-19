@@ -4,6 +4,7 @@
 
 #include "dkc1_mods.h"
 
+#include "dkc1_game_font.h"
 #include "dkc1_mod_font.h"
 #include "dkc1_ghost.h"
 #include "dkc1_net.h"
@@ -195,6 +196,7 @@ typedef struct Mod {
   StorageEntry storage[kMaxStorage];
   int storage_count;
   bool storage_loaded;
+  bool classic_font;       /* hud.font("classic"): the old 6x10 font */
   char incompatible[128];
   long long stamp;          /* newest file time in the mod, for auto reload */
   int tick_ref;            /* run()/wait() scheduler from the prelude */
@@ -750,6 +752,7 @@ void Dkc1ModsInit(const Dkc1ModsConfig *config) {
   if (s_user_dir[0] && s_config.mod_dir_count > 0) MakeDir(s_dirs[0]);
   s_initialized = true;
   Dkc1GhostSetRom(s_config.rom, s_config.rom_size);
+  Dkc1GameFontLoad(s_config.rom, s_config.rom_size);
   LoadAll();
   int enabled = Dkc1ModsEnabledCount();
   fprintf(stderr, "[mods] %d found, %d enabled\n", s_mod_count, enabled);
@@ -1258,15 +1261,42 @@ static int NextGlyph(const char **s) {
   return c;
 }
 
+/* Text uses the game's outlined font (read from the ROM) unless it is
+ * unavailable or a mod picked the classic 6x10 font for its own drawing. */
+static bool s_classic_text;
+
+static bool ClassicText(void) {
+  return s_classic_text || !Dkc1GameFontReady();
+}
+
+static int GlyphAdvance(int c) {
+  if (ClassicText()) return kDkc1ModFontWidth;
+  const Dkc1GameGlyph *g = Dkc1GameFontGlyph(c);
+  /* Neighbouring outlines overlap by one pixel, like the world map. */
+  return g->width ? g->width - 1 : 4;
+}
+
 static int TextWidth(const char *text, int scale) {
   int best = 0, cur = 0;
+  const int tail = ClassicText() ? 0 : 1;
   for (const char *s = text; *s;) {
     if (*s == '\n') { s++; cur = 0; continue; }
-    NextGlyph(&s);
-    cur += kDkc1ModFontWidth * scale;
-    if (cur > best) best = cur;
+    cur += GlyphAdvance(NextGlyph(&s)) * scale;
+    if (cur + tail * scale > best) best = cur + tail * scale;
   }
   return best;
+}
+
+/* Bytes of text (whole UTF-8 characters) that fit in a width. */
+static int FitText(const char *text, int width) {
+  int cur = ClassicText() ? 0 : 1;
+  const char *s = text;
+  while (*s && *s != '\n') {
+    const char *before = s;
+    cur += GlyphAdvance(NextGlyph(&s));
+    if (cur > width) return (int)(before - text);
+  }
+  return (int)(s - text);
 }
 
 static int TextLines(const char *text) {
@@ -1275,8 +1305,9 @@ static int TextLines(const char *text) {
   return lines;
 }
 
-static void DrawText(const char *text, int x, int y, uint32_t color,
-                     int scale) {
+/* Draws fill pixels in color and the outline in outline (alpha kept). */
+static void DrawTextOutlined(const char *text, int x, int y, uint32_t color,
+                             uint32_t outline, int scale) {
   int cx = x;
   for (const char *s = text; *s;) {
     if (*s == '\n') {
@@ -1286,13 +1317,31 @@ static void DrawText(const char *text, int x, int y, uint32_t color,
       continue;
     }
     const int c = NextGlyph(&s);
-    const uint8_t *g = kDkc1ModFont[c - kDkc1ModFontFirst];
-    for (int row = 0; row < kDkc1ModFontHeight; row++)
-      for (int col = 0; col < kDkc1ModFontWidth; col++)
-        if (g[row] & (0x80 >> col))
-          FillRect(cx + col * scale, y + row * scale, scale, scale, color);
-    cx += kDkc1ModFontWidth * scale;
+    if (ClassicText()) {
+      const uint8_t *g = kDkc1ModFont[c - kDkc1ModFontFirst];
+      for (int row = 0; row < kDkc1ModFontHeight; row++)
+        for (int col = 0; col < kDkc1ModFontWidth; col++)
+          if (g[row] & (0x80 >> col))
+            FillRect(cx + col * scale, y + row * scale, scale, scale, color);
+    } else {
+      const Dkc1GameGlyph *g = Dkc1GameFontGlyph(c);
+      /* Cell row 0 is one pixel above y, so ink starts at y + 1 like the
+       * classic font and accents use the rows above. */
+      for (int row = 0; row < kDkc1GameFontCell; row++)
+        for (int col = 0; col < g->width; col++) {
+          const uint8_t bit = (uint8_t)(0x80 >> (g->left + col));
+          if (!((g->fill[row] | g->line[row]) & bit)) continue;
+          FillRect(cx + col * scale, y + (row - 1) * scale, scale, scale,
+                   (g->fill[row] & bit) ? color : outline);
+        }
+    }
+    cx += GlyphAdvance(c) * scale;
   }
+}
+
+static void DrawText(const char *text, int x, int y, uint32_t color,
+                     int scale) {
+  DrawTextOutlined(text, x, y, color, color & 0xff000000u, scale);
 }
 
 static void DrawImage(const Image *img, int x, int y, int scale, bool flip) {
@@ -1886,18 +1935,37 @@ static int L_Text(lua_State *L) {
   const uint32_t color = CheckColor(L, 4, 0xffffff);
   const int scale = (int)luaL_optinteger(L, 5, 1);
   luaL_argcheck(L, scale >= 1 && scale <= 8, 5, "scale 1..8");
-  if (!lua_isnoneornil(L, 6))
-    DrawText(text, x + 1, y + 1, CheckColor(L, 6, 0), scale);
+  s_classic_text = ModOf(L)->classic_font;
+  if (!lua_isnoneornil(L, 6)) {
+    const uint32_t shadow = CheckColor(L, 6, 0);
+    DrawTextOutlined(text, x + 1, y + 1, shadow, shadow, scale);
+  }
   DrawText(text, x, y, color, scale);
   lua_pushinteger(L, TextWidth(text, scale));
+  s_classic_text = false;
   return 1;
 }
 static int L_Measure(lua_State *L) {
   const char *text = luaL_checkstring(L, 1);
   const int scale = (int)luaL_optinteger(L, 2, 1);
+  s_classic_text = ModOf(L)->classic_font;
   lua_pushinteger(L, TextWidth(text, scale));
   lua_pushinteger(L, TextLines(text) * kDkc1ModFontHeight * scale);
+  s_classic_text = false;
   return 2;
+}
+/* hud.font("game" | "classic"): which font this mod's hud.text uses.
+ * Returns the font now in use; with no argument it only reports it. */
+static int L_Font(lua_State *L) {
+  Mod *m = ModOf(L);
+  if (!lua_isnoneornil(L, 1)) {
+    const char *name = luaL_checkstring(L, 1);
+    if (strcmp(name, "game") == 0) m->classic_font = false;
+    else if (strcmp(name, "classic") == 0) m->classic_font = true;
+    else return luaL_argerror(L, 1, "\"game\" or \"classic\"");
+  }
+  lua_pushstring(L, m->classic_font || !Dkc1GameFontReady() ? "classic" : "game");
+  return 1;
 }
 static int L_LoadImage(lua_State *L) {
   Mod *m = ModOf(L);
@@ -2158,7 +2226,7 @@ static void DrawGhost(const Dkc1NetPlayerState *st, const char *name, uint32_t c
                 st->pose, st->facing_left, st->kong, 176);
   if (!name || !Dkc1GhostBounds(st->pose, &x0, &y0, &x1, &y1)) return;
   const int tw = TextWidth(name, 1);
-  DrawText(name, sx - tw / 2 + 1, sy + y0 - 9, 0x80000000u, 1);
+  if (ClassicText()) DrawText(name, sx - tw / 2 + 1, sy + y0 - 9, 0x80000000u, 1);
   DrawText(name, sx - tw / 2, sy + y0 - 10, color, 1);
 }
 
@@ -2343,7 +2411,7 @@ static void RegisterApi(lua_State *L) {
   static const luaL_Reg kHud[] = {
     {"width", L_HudWidth}, {"height", L_HudHeight}, {"rgba", L_Rgba},
     {"rect", L_Rect}, {"rect_outline", L_RectOutline}, {"pixel", L_Pixel},
-    {"text", L_Text}, {"measure", L_Measure}, {"load_image", L_LoadImage},
+    {"text", L_Text}, {"measure", L_Measure}, {"font", L_Font}, {"load_image", L_LoadImage},
     {"image", L_Image}, {"image_size", L_ImageSize}, {NULL, NULL}};
   SetFuncs(L, "hud", kHud);
   static const luaL_Reg kDkc[] = {
@@ -2528,22 +2596,22 @@ void Dkc1ModMenuInput(int action) {
   }
 }
 
-static const uint32_t kMenuBg = 0x30101018u;   /* ~80% opaque */
+static const uint32_t kMenuBg = 0x264a3220u;   /* wood brown, ~85% opaque: the font's black outline shows on it */
 static const uint32_t kMenuHi = 0x00f0c030u;
 static const uint32_t kMenuText = 0x00f0f0f0u;
 static const uint32_t kMenuDim = 0x00909098u;
 static const uint32_t kMenuErr = 0x00ff6060u;
 
-static void WrapText(const char *text, int x, int y, int max_chars,
+static void WrapText(const char *text, int x, int y, int max_width,
                      int max_lines, uint32_t color) {
   char line[128];
   const char *p = text;
   for (int l = 0; l < max_lines && *p; l++) {
-    int n = (int)strlen(p);
-    if (n > max_chars) {
-      n = max_chars;
+    int n = FitText(p, max_width);
+    if (p[n] && p[n] != '\n') {
+      const int fit = n;
       while (n > 0 && p[n] != ' ') n--;
-      if (n == 0) n = max_chars;
+      if (n == 0) n = fit > 0 ? fit : 1;
     }
     if (n >= (int)sizeof line) n = (int)sizeof line - 1;
     memcpy(line, p, (size_t)n);
@@ -2552,6 +2620,17 @@ static void WrapText(const char *text, int x, int y, int max_chars,
     p += n;
     while (*p == ' ') p++;
   }
+}
+
+/* "[x]" / "[ ]" with the mark slot as wide as an x, so names line up in
+ * the proportional font. Returns the x where the label continues. */
+static int DrawCheckbox(int x, int y, bool checked, uint32_t color) {
+  DrawText("[", x, y, color, 1);
+  x += GlyphAdvance('[');
+  if (checked) DrawText("x", x, y, color, 1);
+  x += GlyphAdvance('x');
+  DrawText("]", x, y, color, 1);
+  return x + GlyphAdvance(']') + GlyphAdvance(' ');
 }
 
 static void DrawMenu(void) {
@@ -2564,7 +2643,7 @@ static void DrawMenu(void) {
   FillRect(x0, y0 + panel_h - 1, panel_w, 1, kMenuHi);
   const int tx = x0 + 8;
   int y = y0 + 6;
-  const int max_chars = (panel_w - 16) / kDkc1ModFontWidth;
+  const int max_width = panel_w - 16;
   const int rows = 12;
   if (s_menu.page == kPageMain) {
     DrawText("MENU", tx, y, kMenuHi, 2);
@@ -2581,8 +2660,8 @@ static void DrawMenu(void) {
       y += 14;
     }
     WrapText("Esc/B: back   Enter/A: select", tx, y0 + panel_h - 26,
-             max_chars, 1, kMenuDim);
-    WrapText(s_dirs[0], tx, y0 + panel_h - 14, max_chars, 1, kMenuDim);
+             max_width, 1, kMenuDim);
+    WrapText(s_dirs[0], tx, y0 + panel_h - 14, max_width, 1, kMenuDim);
     return;
   }
   if (s_menu.page == kPageMods) {
@@ -2591,7 +2670,7 @@ static void DrawMenu(void) {
     if (!s_mod_count) {
       WrapText("No mods found. Copy a folder with main.lua (or a .lua "
                "file) into the mods folder and choose Reload mods.",
-               tx, y, max_chars, 6, kMenuText);
+               tx, y, max_width, 6, kMenuText);
       return;
     }
     const int cur = s_menu.cursor[kPageMods];
@@ -2602,28 +2681,29 @@ static void DrawMenu(void) {
       const Mod *m = &s_mods[i];
       const bool sel = cur == i;
       char label[160];
-      snprintf(label, sizeof label, "[%c] %.*s%s", m->enabled ? 'x' : ' ',
-               max_chars - 8, m->name,
+      snprintf(label, sizeof label, "%s%s", m->name,
                m->L && m->option_count ? " >" : "");
+      const uint32_t color = m->errored ? kMenuErr : sel ? kMenuHi : kMenuText;
       DrawText(sel ? ">" : " ", tx, y, kMenuHi, 1);
-      DrawText(label, tx + 10, y,
-               m->errored ? kMenuErr : sel ? kMenuHi : kMenuText, 1);
+      const int lx = DrawCheckbox(tx + 10, y, m->enabled, color);
+      label[FitText(label, tx + max_width - lx)] = 0;
+      DrawText(label, lx, y, color, 1);
       y += 11;
     }
     const Mod *m = &s_mods[cur];
     int fy = y0 + panel_h - 50;
     FillRect(x0 + 4, fy - 4, panel_w - 8, 1, kMenuDim);
     if (m->errored) {
-      WrapText(m->error, tx, fy, max_chars, 3, kMenuErr);
+      WrapText(m->error, tx, fy, max_width, 3, kMenuErr);
     } else {
       char info[400];
       snprintf(info, sizeof info, "%s%s%s%s%s", m->description,
                m->author[0] ? "  Author: " : "", m->author,
                m->version[0] ? "  v" : "", m->version);
-      WrapText(info, tx, fy, max_chars, 3, kMenuDim);
+      WrapText(info, tx, fy, max_width, 3, kMenuDim);
     }
     WrapText("A: toggle   >: options   B: back", tx,
-             y0 + panel_h - 14, max_chars, 1, kMenuDim);
+             y0 + panel_h - 14, max_width, 1, kMenuDim);
     return;
   }
   Mod *m = &s_mods[s_menu.mod];
@@ -2633,18 +2713,21 @@ static void DrawMenu(void) {
     const Option *o = &m->options[i];
     const bool sel = s_menu.cursor[kPageOptions] == i;
     char label[128];
-    if (o->kind == kOptCheckbox)
-      snprintf(label, sizeof label, "[%c] %s", o->value ? 'x' : ' ', o->name);
-    else if (o->kind == kOptSlider)
+    int lx = tx + 10;
+    const uint32_t color = sel ? kMenuHi : kMenuText;
+    if (o->kind == kOptCheckbox) {
+      lx = DrawCheckbox(lx, y, o->value != 0, color);
+      snprintf(label, sizeof label, "%s", o->name);
+    } else if (o->kind == kOptSlider)
       snprintf(label, sizeof label, "%s: < %d >", o->name, o->value);
     else
       snprintf(label, sizeof label, "%s", o->name);
     DrawText(sel ? ">" : " ", tx, y, kMenuHi, 1);
-    DrawText(label, tx + 10, y, sel ? kMenuHi : kMenuText, 1);
+    DrawText(label, lx, y, color, 1);
     y += 12;
   }
   WrapText("A: toggle   </>: adjust   B: back", tx, y0 + panel_h - 14,
-           max_chars, 1, kMenuDim);
+           max_width, 1, kMenuDim);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -2675,7 +2758,7 @@ static void DrawNotes(void) {
     const uint32_t fade = s_notes[i].frames < 30
         ? (uint32_t)(255 - s_notes[i].frames * 255 / 30) : 0;
     const uint32_t bg_alpha = 0x40u + fade * (255u - 0x40u) / 255u;
-    FillRect(x, y, w, 14, (bg_alpha << 24) | 0x101018u);
+    FillRect(x, y, w, 14, (bg_alpha << 24) | 0x4a3220u);
     DrawText(s_notes[i].text, x + 4, y + 2, (fade << 24) | 0xffffffu, 1);
     y += 16;
   }
@@ -3534,23 +3617,27 @@ static void DrawConsole(void) {
   const int lines = 12;
   const int h = lines * kDkc1ModFontHeight + 18;
   const int y0 = s_canvas.h - h;
-  FillRect(0, y0, s_canvas.w, h, 0x40080810u);
+  FillRect(0, y0, s_canvas.w, h, 0x404a3220u);
   FillRect(0, y0, s_canvas.w, 1, kMenuHi);
   const int shown = s_console.log_count < lines ? s_console.log_count : lines;
-  const int max_chars = (s_canvas.w - 8) / kDkc1ModFontWidth;
+  const int max_width = s_canvas.w - 8;
   for (int i = 0; i < shown; i++) {
     const int idx = (s_console.log_head - shown + i + kConsoleLines) % kConsoleLines;
     char line[kConsoleWidth];
     CopyString(line, sizeof line, s_console.log[idx]);
-    if ((int)strlen(line) > max_chars) line[max_chars] = 0;
+    line[FitText(line, max_width)] = 0;
     DrawText(line, 4, y0 + 3 + i * kDkc1ModFontHeight,
              line[0] == '>' ? kMenuHi : kMenuText, 1);
   }
   char prompt[160];
   const bool blink = (snes_frame_counter / 20) & 1;
   snprintf(prompt, sizeof prompt, "/%s%s", s_console.input, blink ? "_" : "");
-  const int len = (int)strlen(prompt);
-  DrawText(len > max_chars ? prompt + (len - max_chars) : prompt, 4,
+  const char *shown_prompt = prompt;
+  while (FitText(shown_prompt, max_width) < (int)strlen(shown_prompt)) {
+    shown_prompt++;
+    while ((*shown_prompt & 0xc0) == 0x80) shown_prompt++;
+  }
+  DrawText(shown_prompt, 4,
            s_canvas.h - kDkc1ModFontHeight - 3, 0xffffff, 1);
 }
 
