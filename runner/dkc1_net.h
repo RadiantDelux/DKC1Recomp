@@ -1,5 +1,5 @@
 #pragma once
-/* Online ghost co-op: up to four players share where their Kong is over
+/* Online ghost co-op: up to sixteen players share where their Kong is over
  * UDP. Each player runs their own game; the others appear as ghosts. One
  * player hosts (the only one who needs an open port) and relays every
  * packet, so clients only ever talk to the host.
@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 enum {
-  kDkc1NetMaxPlayers = 4,
+  kDkc1NetMaxPlayers = 16,
   kDkc1NetNameMax = 15,
   kDkc1NetChatMax = 95,
   kDkc1NetDefaultPort = 27615,
@@ -26,6 +26,18 @@ typedef struct Dkc1NetPlayerState {
   uint8_t facing_left;
   uint8_t kong; /* 1 Donkey, 2 Diddy */
 } Dkc1NetPlayerState;
+
+/* Shared world mode: what one player reports and what the host hands back.
+ * progress is the save's per-level table ($0583-$0682), merged with OR;
+ * consumed holds the level objects (records 0-255) defeated or taken in
+ * the room whose object table is room (0 = not in a level). */
+enum { kDkc1NetProgressSize = 256, kDkc1NetConsumedSize = 32 };
+typedef struct Dkc1NetWorld {
+  uint16_t room;
+  uint8_t consumed[kDkc1NetConsumedSize];
+  uint8_t progress[kDkc1NetProgressSize];
+  uint8_t has_progress; /* 0 while the player has no game file loaded */
+} Dkc1NetWorld;
 
 typedef struct Dkc1NetPeer {
   bool present;
@@ -70,3 +82,14 @@ const Dkc1NetPeer *Dkc1NetGetPeer(int id);
 void Dkc1NetTick(const Dkc1NetPlayerState *local);
 bool Dkc1NetPollEvent(Dkc1NetEvent *event);
 bool Dkc1NetSay(const char *text);
+
+/* Shared world mode. The host decides: its choice reaches every client in
+ * the welcome and roster packets. Before hosting it is just the preference
+ * the next Dkc1NetHost uses. */
+void Dkc1NetSetShared(bool shared);
+bool Dkc1NetShared(void);
+/* Every few frames while shared: report the local world. The host merges
+ * what everyone reports; Dkc1NetTakeWorld returns the merged world for the
+ * local player's room once something new arrived (false otherwise). */
+void Dkc1NetSendWorld(const Dkc1NetWorld *local);
+bool Dkc1NetTakeWorld(Dkc1NetWorld *merged);

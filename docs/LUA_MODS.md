@@ -103,7 +103,7 @@ event. Mods run in alphabetical order of id.
 | `HOOK_ON_ENEMY_DEFEATED` | `sprite, x, y` | An enemy switches to its defeat animation (stomped, rolled into, trampled…) |
 | `HOOK_ON_BOSS_HIT` | `sprite` | A boss takes a hit |
 | `HOOK_ON_BOSS_DEFEATED` | `level` | The boss of a lair is beaten (followed by `HOOK_ON_LEVEL_COMPLETE`) |
-| `HOOK_ON_NET_JOIN` | `player, name` | Someone joined the online game (player 1-4) |
+| `HOOK_ON_NET_JOIN` | `player, name` | Someone joined the online game (player 1-16) |
 | `HOOK_ON_NET_LEAVE` | `player, name` | Someone left or timed out |
 | `HOOK_ON_NET_CHAT` | `player, name, text` | A chat message arrived |
 | `HOOK_ON_CHECKPOINT` | `x` | The checkpoint barrel breaks |
@@ -252,11 +252,49 @@ Limits:
 
 ### `net` — online play
 
-Up to four players see each other's Kong as a **ghost**: each one plays
+Up to sixteen players see each other's Kong as a **ghost**: each one plays
 their own game, and the others are drawn semi-transparent, with their name,
-when they are in the same level area. Ghosts never touch the game: they
-cannot be hit, carried or stood on, and nothing is synchronised except
-where each Kong is, its pose and the chat.
+when they are in the same place. A place is what the game itself uses for
+checkpoints (the table at `$BC:BABA`): a level's main entrance, its
+checkpoint barrel and the ways back from its bonus rooms and DK's house are
+one place, so players keep seeing each other after a bonus room or a
+respawn even though the entrance id (`$003E`) differs. Ghosts never touch the game: they
+cannot be hit, carried or stood on.
+
+Online play does not need this mod: the in-game menu (Esc on Linux,
+Shift+Esc on Windows, R3 on a controller) has an **Online** page with the
+name, the address and port, host, join, chat, leave, the shared world
+switch and the player list. Its settings are kept in `online.cfg` in the
+user directory.
+
+**Shared world.** The host can turn on *Shared world* before or during
+the game. Then, besides the ghosts:
+
+- **Level progress** is shared: the save's per-level table
+  (`$0583-$0682`: cleared levels, the Kong who cleared them and the bonus
+  rooms found) of every player is merged with OR, so a level anyone
+  clears is cleared for everyone. It applies to whichever file each
+  player has loaded, and is saved with it.
+- **Defeated enemies and taken items** are shared between players in the
+  same room: Kritters, Klumps, Neckys, Zingers, Klaptraps, Slippas,
+  Armies, Krushas, Gnawtys, Manky Kongs, Chomps, Bitesizes, Squidges,
+  Rockkrocs, banana bunches, KONG letters, life balloons and animal
+  tokens. An object another player used up never
+  appears, or vanishes if it is on screen. One that touches your Kong
+  waits (it may be held or ridden).
+- Barrels, animal crates, invincible enemies, bosses and the game's
+  helper objects stay local, and so do single bananas.
+- Objects used up in a room are forgotten two seconds after the last
+  player leaves it, so replaying a level brings them back.
+- RetroAchievements waits while the shared world changes memory, as it
+  does for mods.
+
+How a used-up object is detected: `$192B+record` holds the actor slot of
+a placed object, or 0 when it may spawn. Scrolling an object away clears
+it (BD:F570), so it comes back; defeating or taking it frees the actor
+(BD:F476) and leaves it set. An object whose actor vanished while the byte
+stayed set is used up. More than three at once (a death or a level
+reload) is ignored, as is the first half second in a room.
 
 | Function | Description |
 |---|---|
@@ -265,7 +303,7 @@ where each Kong is, its pose and the chat.
 | `net.leave()` | Leaves (the host leaving ends the game for everyone) |
 | `net.say(text)` | Sends a chat message (95 characters) to everyone; `false` if offline |
 | `net.status()` | `"off"`, `"hosting"`, `"connecting"` or `"connected"` |
-| `net.id()` | Your player number (1-4), or `nil` |
+| `net.id()` | Your player number (1-16), or `nil` |
 | `net.name()` / `net.set_name(name)` | Your name (15 printable ASCII characters), sent when you host or join |
 | `net.players()` | List of `{id, name, me, in_level, level, area, x, y, kong}` |
 
@@ -274,9 +312,11 @@ How it works:
 - The host is the only one who needs a reachable port: over the internet,
   forward that **UDP** port on the router to the host's computer. Clients
   send to the host and the host relays to everyone else.
-- Every player sends their state once per frame (17 bytes). The host
-  drops a player after 10 seconds without packets, and a client gives up
-  after 10 seconds without an answer.
+- Every player sends their state once per frame (17 bytes); in a shared
+  world also their world every 10 frames (297 bytes), and the host sends
+  each player the merged world for their room. The host drops a player
+  after 10 seconds without packets, and a client gives up after 10
+  seconds without an answer.
 - Chat messages are sent three times and duplicates are dropped, so a
   lost packet rarely loses a message; there is no other retransmission.
 - Ghost art comes straight from the ROM: the pose pointer table at
@@ -290,7 +330,8 @@ How it works:
 
 Environment variables (desktop and headless): `DKC1_NET_HOST=<port>`
 (`1` means the default port) or `DKC1_NET_JOIN=<address[:port]>` start a
-session at launch, `DKC1_NET_NAME` sets the name. The debug option
+session at launch, `DKC1_NET_NAME` sets the name and `DKC1_NET_SHARED=1`
+turns on the shared world when hosting. The debug option
 `DKC1_NET_SELF_GHOST=N` draws your own Kong as a ghost N pixels to the
 right, to check the ghost art against the real sprite.
 
@@ -440,8 +481,8 @@ What coopdx has that is missing here, and why:
 - **Shared online play.** coopdx syncs objects and players with the
   port's own code. Here every player runs their own game and the others
   are ghosts: DKC1 only has one active Kong and reads two controllers, so
-  Kongs that touch each other, enemies and items would need a different
-  game engine.
+  Kongs cannot touch each other. The shared world copies progress and
+  used-up enemies and items between the games instead.
 - **Warping anywhere.** `dkc.warp_next` only redirects the next level
   picked on the world map; it cannot leave a level that is running.
 - **Custom object behaviour** (`hook_behavior`). Existing actors can be

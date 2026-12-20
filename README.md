@@ -223,6 +223,13 @@ Mods > RetroAchievements... on Windows; R3 on a controller) and choose
 as a popup with the badge, and only the session token is saved. See
 [docs/RETROACHIEVEMENTS.md](docs/RETROACHIEVEMENTS.md).
 
+**Online play:** up to 16 players, from the **Online** page of the same menu
+(host, join, chat, player list). Each player runs their own game and sees
+the others as ghosts. With **Shared world** on, the host's group also shares
+level progress and the enemies and items each player defeats or takes. The
+host forwards its UDP port (27615 by default). See the `net` section of
+[docs/LUA_MODS.md](docs/LUA_MODS.md).
+
 The optional **Mods > Baby Kong** switch replaces active Donkey with Kiddy
 Kong's DKC3 gameplay frames and a heavier, Kiddy-inspired movement profile.
 Choose **Mods > Choose DKC3 ROM...** once to select the exact supported,

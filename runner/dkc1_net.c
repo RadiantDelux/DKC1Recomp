@@ -24,7 +24,7 @@ typedef int NetSocket;
 
 /* Wire format: "DKN" + protocol version, packet type, sender id, payload.
  * Multi-byte values are little-endian. */
-enum { kProtocol = 1 };
+enum { kProtocol = 2 }; /* 2: sixteen players, shared world */
 enum {
   kPacketHello = 1,   /* client -> host: name */
   kPacketWelcome,     /* host -> client: your id */
@@ -33,24 +33,35 @@ enum {
   kPacketRoster,      /* host -> clients: who is in */
   kPacketChat,        /* anyone, relayed by the host: sequence, text */
   kPacketBye,         /* leaving */
+  kPacketWorld,       /* shared mode: client -> host its world, host -> client the merged one */
 };
 enum {
   kHeaderSize = 6,
   kStatePayload = 11,
-  kMaxPacket = 128,
+  kMaxPacket = 512, /* the roster is 16 x 16 bytes */
   kHelloRetryFrames = 30,
   kConnectGiveUpFrames = 600,
   kTimeoutFrames = 600, /* ten seconds without a packet */
   kRosterFrames = 60,
   kRepeat = 3,          /* chat and goodbyes are sent this many times */
   kMaxEvents = 32,
+  kWorldPayload = 3 + kDkc1NetConsumedSize + kDkc1NetProgressSize,
+  kMaxRooms = 64,
+  kRoomForgetFrames = 120, /* a room nobody is in is forgotten after 2 s */
 };
+
+typedef struct Room {
+  uint16_t room; /* 0: free */
+  uint8_t consumed[kDkc1NetConsumedSize];
+  uint32_t idle_frames;
+} Room;
 
 typedef struct Slot {
   Dkc1NetPeer peer;
   struct sockaddr_in addr; /* host only: where this client lives */
   uint32_t silent_frames;
   int last_chat; /* -1 before the first one: duplicate filter */
+  uint16_t room; /* host: the room this player last reported */
 } Slot;
 
 static struct {
@@ -64,6 +75,13 @@ static struct {
   uint16_t chat_seq;
   Dkc1NetEvent events[kMaxEvents];
   int event_head, event_count;
+  bool shared, shared_pref;
+  /* Host: the merged world. Client: the last world the host sent. */
+  uint8_t progress[kDkc1NetProgressSize];
+  bool any_progress;
+  Room rooms[kMaxRooms];
+  Dkc1NetWorld received;
+  bool world_fresh;
 } s_session_net = {.sock = kNoSocket, .local_id = -1};
 
 static void SetError(char *error, size_t size, const char *text) {
@@ -172,6 +190,7 @@ static void SendRoster(void) {
     memcpy(p + n, s_session_net.slots[i].peer.name, kDkc1NetNameMax);
     n += kDkc1NetNameMax;
   }
+  p[n++] = s_session_net.shared;
   Broadcast(p, n, -1);
 }
 
@@ -187,6 +206,12 @@ static void Reset(void) {
   s_session_net.local_id = -1;
   s_session_net.frames = s_session_net.silent_frames = 0;
   for (int i = 0; i < kDkc1NetMaxPlayers; i++) ClearSlot(i);
+  s_session_net.shared = false;
+  memset(s_session_net.progress, 0, sizeof s_session_net.progress);
+  s_session_net.any_progress = false;
+  memset(s_session_net.rooms, 0, sizeof s_session_net.rooms);
+  memset(&s_session_net.received, 0, sizeof s_session_net.received);
+  s_session_net.world_fresh = false;
 }
 
 static void Close(const char *why) {
@@ -201,6 +226,7 @@ bool Dkc1NetHost(int port, const char *name, char *error, size_t error_size) {
   if (!OpenSocket(port, error, error_size)) return false;
   s_session_net.mode = kDkc1NetHosting;
   s_session_net.local_id = 0;
+  s_session_net.shared = s_session_net.shared_pref;
   CleanName(s_session_net.name, name);
   s_session_net.slots[0].peer.present = true;
   memcpy(s_session_net.slots[0].peer.name, s_session_net.name, sizeof s_session_net.name);
@@ -304,6 +330,114 @@ static void HandleState(int from, const uint8_t *p, size_t len) {
   peer->has_state = true;
 }
 
+/* Shared world ------------------------------------------------------------ */
+
+static size_t PutWorld(uint8_t *p, const Dkc1NetWorld *w) {
+  Put16(p, w->room);
+  p[2] = w->has_progress ? 1 : 0;
+  memcpy(p + 3, w->consumed, kDkc1NetConsumedSize);
+  memcpy(p + 3 + kDkc1NetConsumedSize, w->progress, kDkc1NetProgressSize);
+  return kWorldPayload;
+}
+
+static bool ParseWorld(const uint8_t *p, size_t len, Dkc1NetWorld *w) {
+  if (len < kWorldPayload) return false;
+  w->room = Get16(p);
+  w->has_progress = p[2] & 1;
+  memcpy(w->consumed, p + 3, kDkc1NetConsumedSize);
+  memcpy(w->progress, p + 3 + kDkc1NetConsumedSize, kDkc1NetProgressSize);
+  return true;
+}
+
+static Room *FindRoom(uint16_t room, bool create) {
+  Room *free_room = NULL;
+  for (int i = 0; i < kMaxRooms; i++) {
+    if (s_session_net.rooms[i].room == room) return &s_session_net.rooms[i];
+    if (!s_session_net.rooms[i].room && !free_room) free_room = &s_session_net.rooms[i];
+  }
+  if (!create || !free_room) return NULL;
+  memset(free_room, 0, sizeof *free_room);
+  free_room->room = room;
+  return free_room;
+}
+
+/* Host: fold one player's report into the merged world. */
+static void MergeWorld(int id, const Dkc1NetWorld *w) {
+  if (!s_session_net.shared || id < 0 || id >= kDkc1NetMaxPlayers) return;
+  s_session_net.slots[id].room = w->room;
+  if (w->has_progress) {
+    for (int i = 0; i < kDkc1NetProgressSize; i++) s_session_net.progress[i] |= w->progress[i];
+    s_session_net.any_progress = true;
+  }
+  Room *r = w->room ? FindRoom(w->room, true) : NULL;
+  if (r) {
+    for (int i = 0; i < kDkc1NetConsumedSize; i++) r->consumed[i] |= w->consumed[i];
+    r->idle_frames = 0;
+  }
+}
+
+/* Host: the merged world as seen from one room. */
+static void MergedFor(uint16_t room, Dkc1NetWorld *w) {
+  memset(w, 0, sizeof *w);
+  w->room = room;
+  w->has_progress = s_session_net.any_progress;
+  memcpy(w->progress, s_session_net.progress, sizeof w->progress);
+  const Room *r = room ? FindRoom(room, false) : NULL;
+  if (r) memcpy(w->consumed, r->consumed, sizeof w->consumed);
+}
+
+static void ForgetEmptyRooms(void) {
+  for (int i = 0; i < kMaxRooms; i++) {
+    Room *r = &s_session_net.rooms[i];
+    if (!r->room) continue;
+    bool used = false;
+    for (int k = 0; k < kDkc1NetMaxPlayers && !used; k++)
+      used = s_session_net.slots[k].peer.present && s_session_net.slots[k].room == r->room;
+    if (used) r->idle_frames = 0;
+    else if (++r->idle_frames > kRoomForgetFrames) memset(r, 0, sizeof *r);
+  }
+}
+
+void Dkc1NetSetShared(bool shared) {
+  s_session_net.shared_pref = shared;
+  if (s_session_net.mode == kDkc1NetHosting && s_session_net.shared != shared) {
+    s_session_net.shared = shared;
+    SendRoster();
+  }
+}
+
+bool Dkc1NetShared(void) {
+  return s_session_net.mode == kDkc1NetOff ? s_session_net.shared_pref : s_session_net.shared;
+}
+
+void Dkc1NetSendWorld(const Dkc1NetWorld *local) {
+  if (!local || !s_session_net.shared) return;
+  uint8_t p[kMaxPacket];
+  if (s_session_net.mode == kDkc1NetConnected) {
+    const size_t n = Header(p, kPacketWorld, s_session_net.local_id);
+    SendTo(&s_session_net.host_addr, p, n + PutWorld(p + n, local));
+  } else if (s_session_net.mode == kDkc1NetHosting) {
+    MergeWorld(s_session_net.local_id, local);
+    for (int i = 0; i < kDkc1NetMaxPlayers; i++) {
+      const Slot *s = &s_session_net.slots[i];
+      if (i == s_session_net.local_id || !s->peer.present) continue;
+      Dkc1NetWorld w;
+      MergedFor(s->room, &w);
+      const size_t n = Header(p, kPacketWorld, s_session_net.local_id);
+      SendTo(&s->addr, p, n + PutWorld(p + n, &w));
+    }
+    MergedFor(local->room, &s_session_net.received);
+    s_session_net.world_fresh = true;
+  }
+}
+
+bool Dkc1NetTakeWorld(Dkc1NetWorld *merged) {
+  if (!s_session_net.shared || !s_session_net.world_fresh) return false;
+  s_session_net.world_fresh = false;
+  *merged = s_session_net.received;
+  return true;
+}
+
 static void HostReceive(const struct sockaddr_in *from, const uint8_t *p, size_t len) {
   const int type = p[4];
   int id = -1;
@@ -332,6 +466,7 @@ static void HostReceive(const struct sockaddr_in *from, const uint8_t *p, size_t
     }
     size_t n = Header(out, kPacketWelcome, s_session_net.local_id);
     out[n++] = (uint8_t)id;
+    out[n++] = s_session_net.shared;
     SendTo(from, out, n);
     SendRoster();
     return;
@@ -349,6 +484,9 @@ static void HostReceive(const struct sockaddr_in *from, const uint8_t *p, size_t
     memcpy(out, p, len);
     out[5] = (uint8_t)id;
     HandleChat(id, p + kHeaderSize, len - kHeaderSize, out, len);
+  } else if (type == kPacketWorld) {
+    Dkc1NetWorld w;
+    if (ParseWorld(p + kHeaderSize, len - kHeaderSize, &w)) MergeWorld(id, &w);
   } else if (type == kPacketBye) {
     DropClient(id, "left");
   }
@@ -364,6 +502,7 @@ static void ClientReceive(const struct sockaddr_in *from, const uint8_t *p, size
     if (s_session_net.mode == kDkc1NetConnecting) {
       s_session_net.mode = kDkc1NetConnected;
       s_session_net.local_id = body[0];
+      s_session_net.shared = body_len >= 2 && body[1];
       PushEvent(kDkc1NetEventConnected, -1, NULL);
     }
   } else if (type == kPacketReject) {
@@ -389,10 +528,18 @@ static void ClientReceive(const struct sockaddr_in *from, const uint8_t *p, size
         ClearSlot(i);
       }
     }
+    if (body_len > kDkc1NetMaxPlayers * (1 + kDkc1NetNameMax))
+      s_session_net.shared = body[kDkc1NetMaxPlayers * (1 + kDkc1NetNameMax)] != 0;
   } else if (type == kPacketState) {
     HandleState(sender, body, body_len);
   } else if (type == kPacketChat) {
     HandleChat(sender, body, body_len, p, len);
+  } else if (type == kPacketWorld) {
+    Dkc1NetWorld w;
+    if (ParseWorld(body, body_len, &w)) {
+      s_session_net.received = w;
+      s_session_net.world_fresh = true;
+    }
   } else if (type == kPacketBye) {
     Close("the host left");
   }
@@ -436,6 +583,7 @@ void Dkc1NetTick(const Dkc1NetPlayerState *local) {
       if (s_session_net.slots[i].peer.present && ++s_session_net.slots[i].silent_frames > kTimeoutFrames)
         DropClient(i, "timed out");
     if (s_session_net.frames % kRosterFrames == 0) SendRoster();
+    if (s_session_net.shared) ForgetEmptyRooms();
   }
   if (local) {
     Dkc1NetPeer *me = &s_session_net.slots[s_session_net.local_id].peer;

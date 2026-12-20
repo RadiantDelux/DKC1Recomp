@@ -9,6 +9,7 @@
 #include "dkc1_mod_font.h"
 #include "dkc1_ghost.h"
 #include "dkc1_net.h"
+#include "dkc1_coop_world.h"
 #include "dkc1_spawn.h"
 #include "dkc1_video.h"
 
@@ -743,6 +744,8 @@ static void UnloadAll(void) {
 }
 
 static void NetStartFromEnvironment(void);
+static void OnlineLoad(void);
+static void OnlineSetPort(int port);
 
 void Dkc1ModsInit(const Dkc1ModsConfig *config) {
   if (s_initialized) Dkc1ModsShutdown();
@@ -763,6 +766,7 @@ void Dkc1ModsInit(const Dkc1ModsConfig *config) {
   LoadAll();
   int enabled = Dkc1ModsEnabledCount();
   fprintf(stderr, "[mods] %d found, %d enabled\n", s_mod_count, enabled);
+  OnlineLoad();
   NetStartFromEnvironment();
 }
 
@@ -2140,7 +2144,9 @@ static Dkc1NetPlayerState s_net_local;
 static bool s_self_ghost;
 static int s_self_ghost_dx;
 static const uint32_t kGhostColors[kDkc1NetMaxPlayers] = {
-  0xffd040, 0x50c8ff, 0x70ff70, 0xff80d0};
+  0xffd040, 0x50c8ff, 0x70ff70, 0xff80d0, 0xff9040, 0xb090ff,
+  0x40e0d0, 0xf0f0f0, 0xff5050, 0xa0e040, 0x8098ff, 0xffb0b0,
+  0xe0c080, 0x60ffb0, 0xd070ff, 0xc0c0c0};
 
 static void NetLocalState(Dkc1NetPlayerState *st) {
   memset(st, 0, sizeof *st);
@@ -2158,7 +2164,7 @@ static void NetLocalState(Dkc1NetPlayerState *st) {
 typedef struct NetCall { int id; const char *name, *text; } NetCall;
 static int PushNetCall(lua_State *L, const void *ctx) {
   const NetCall *c = ctx;
-  lua_pushinteger(L, c->id + 1); /* players are numbered 1..4, as in net.players() */
+  lua_pushinteger(L, c->id + 1); /* players are numbered 1..16, as in net.players() */
   lua_pushstring(L, c->name);
   if (!c->text) return 2;
   lua_pushstring(L, c->text);
@@ -2201,14 +2207,41 @@ static void NetEvents(void) {
   }
 }
 
+/* Shared world mode (dkc1_coop_world.c): after each game frame, report
+ * the local world every 10 frames and apply what the host merged. */
+static void SharedWorldService(void) {
+  static uint32_t frames;
+  static bool was_shared;
+  const Dkc1NetMode mode = Dkc1NetGetMode();
+  const bool shared = Dkc1NetShared() &&
+                      (mode == kDkc1NetHosting || mode == kDkc1NetConnected);
+  if (shared != was_shared) {
+    was_shared = shared;
+    Dkc1CoopWorldReset();
+  }
+  if (!shared) return;
+  Dkc1NetWorld local, merged;
+  Dkc1CoopWorldFrame(s_net_local.in_level, s_net_local.x, s_net_local.y, &local);
+  if (++frames % 10 == 0) Dkc1NetSendWorld(&local);
+  if (Dkc1NetTakeWorld(&merged)) {
+    /* Counted like mod writes: RetroAchievements waits meanwhile. */
+    const int writes = Dkc1CoopWorldApply(&merged, s_net_local.x, s_net_local.y);
+    s_game_writes += (uint32_t)writes;
+  }
+}
+
 static void NetService(bool fresh) {
   if (fresh) NetLocalState(&s_net_local);
   Dkc1NetTick(&s_net_local);
+  if (fresh) SharedWorldService();
   NetEvents();
 }
 
 static bool GhostScreen(const Dkc1NetPlayerState *st, int *sx, int *sy) {
-  if (!st->in_level || !s_net_local.in_level || st->entrance != s_net_local.entrance)
+  /* Same place, not the same entrance: coming back from a bonus room or a
+   * checkpoint enters the same level through another entrance id. */
+  if (!st->in_level || !s_net_local.in_level ||
+      Dkc1CoopPlace(st->entrance) != Dkc1CoopPlace(s_net_local.entrance))
     return false;
   /* The same mapping as dkc.world_to_screen. */
   *sx = st->x - Read16(0x088b) + (Dkc1VideoWidth() - 256) / 2;
@@ -2258,10 +2291,14 @@ static void NetStartFromEnvironment(void) {
   char error[96] = "";
   const char *host = getenv("DKC1_NET_HOST");
   const char *join = getenv("DKC1_NET_JOIN");
+  const char *shared = getenv("DKC1_NET_SHARED");
+  if (shared && *shared) Dkc1NetSetShared(atoi(shared) != 0);
   if (host && *host) {
     const int port = atoi(host) > 1 ? atoi(host) : kDkc1NetDefaultPort;
-    if (Dkc1NetHost(port, s_net_name, error, sizeof error))
+    if (Dkc1NetHost(port, s_net_name, error, sizeof error)) {
       fprintf(stderr, "[net] hosting on UDP port %d\n", port);
+      OnlineSetPort(port);
+    }
     else
       fprintf(stderr, "[net] cannot host: %s\n", error);
   } else if (join && *join) {
@@ -2501,22 +2538,24 @@ static void RegisterApi(lua_State *L) {
 /* ------------------------------------------------------------------------ */
 /* Mods menu                                                                 */
 
-enum { kPageMain, kPageMods, kPageOptions, kPageRa };
+enum { kPageMain, kPageMods, kPageOptions, kPageRa, kPageOnline, kPageCount };
 
 static struct {
   bool open;
   int page;
-  int cursor[4];
+  int cursor[kPageCount];
   int mod; /* index whose options are shown */
 } s_menu;
 
 /* Main page entries; RetroAchievements only in builds that have it. */
-enum { kMainContinue, kMainMods, kMainRa, kMainReload, kMainFolder };
+enum { kMainContinue, kMainMods, kMainOnline, kMainRa, kMainReload, kMainFolder,
+       kMainCount };
 
 static int MainItems(int *ids) {
   int n = 0;
   ids[n++] = kMainContinue;
   ids[n++] = kMainMods;
+  ids[n++] = kMainOnline;
 #ifdef DKC1_HAVE_RCHEEVOS
   ids[n++] = kMainRa;
 #endif
@@ -2623,6 +2662,195 @@ static void RaInput(int action, int *cur) {
 }
 #endif
 
+/* Online page ------------------------------------------------------------- */
+
+enum { kOnlineName, kOnlineAddress, kOnlinePort, kOnlineShared, kOnlineHost,
+       kOnlineJoin, kOnlineOffItems };
+enum { kOnlineSharedOn, kOnlineChat, kOnlineLeave, kOnlineOnItems };
+struct OnlineState {
+  int field; /* item being typed into, -1 none */
+  char name[kDkc1NetNameMax + 1];
+  char address[128];
+  char port[8];
+  char chat[kDkc1NetChatMax + 1];
+  char message[96];
+  bool loaded;
+};
+static struct OnlineState s_online = {.field = -1};
+
+static void OnlineSetPort(int port) {
+  snprintf(s_online.port, sizeof s_online.port, "%d", port);
+}
+
+static void OnlineConfigPath(char *out, size_t size) {
+  snprintf(out, size, "%s/online.cfg", s_user_dir);
+}
+
+static void OnlineSave(void) {
+  if (!s_user_dir[0]) return;
+  char path[1100];
+  OnlineConfigPath(path, sizeof path);
+  FILE *f = fopen(path, "w");
+  if (!f) return;
+  fprintf(f, "name=%s\naddress=%s\nport=%s\nshared=%d\n", s_net_name,
+          s_online.address, s_online.port, Dkc1NetShared() ? 1 : 0);
+  fclose(f);
+}
+
+static void OnlineLoad(void) {
+  if (s_online.loaded) return;
+  s_online.loaded = true;
+  snprintf(s_online.port, sizeof s_online.port, "%d", kDkc1NetDefaultPort);
+  if (!s_user_dir[0]) return;
+  char path[1100], line[256];
+  OnlineConfigPath(path, sizeof path);
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    char *eq = strchr(line, '=');
+    if (!eq) continue;
+    *eq++ = 0;
+    if (!strcmp(line, "name") && *eq) CopyString(s_net_name, sizeof s_net_name, eq);
+    else if (!strcmp(line, "address")) CopyString(s_online.address, sizeof s_online.address, eq);
+    else if (!strcmp(line, "port") && *eq) CopyString(s_online.port, sizeof s_online.port, eq);
+    else if (!strcmp(line, "shared")) Dkc1NetSetShared(atoi(eq) != 0);
+  }
+  fclose(f);
+}
+
+static void OnlineOpen(void) {
+  OnlineLoad();
+  s_menu.page = kPageOnline;
+  s_menu.cursor[kPageOnline] = 0;
+  s_online.field = -1;
+  s_online.message[0] = 0;
+  CopyString(s_online.name, sizeof s_online.name, s_net_name);
+}
+
+static bool OnlineActive(void) { return Dkc1NetGetMode() != kDkc1NetOff; }
+
+static char *OnlineFieldText(int field, size_t *size) {
+  if (OnlineActive()) {
+    *size = sizeof s_online.chat;
+    return field == kOnlineChat ? s_online.chat : NULL;
+  }
+  switch (field) {
+  case kOnlineName: *size = sizeof s_online.name; return s_online.name;
+  case kOnlineAddress: *size = sizeof s_online.address; return s_online.address;
+  case kOnlinePort: *size = sizeof s_online.port; return s_online.port;
+  default: return NULL;
+  }
+}
+
+static void OnlineText(const char *utf8) {
+  size_t size = 0;
+  char *text = OnlineFieldText(s_online.field, &size);
+  if (!text || !utf8) return;
+  for (const char *c = utf8; *c; c++) {
+    const unsigned char ch = (unsigned char)*c;
+    if (ch < 32 || ch >= 127) continue; /* names and chat are ASCII */
+    if (s_online.field == kOnlinePort && (ch < '0' || ch > '9')) continue;
+    if (s_online.field == kOnlineAddress && ch == ' ') continue;
+    const size_t n = strlen(text);
+    if (n + 1 < size) { text[n] = (char)ch; text[n + 1] = 0; }
+  }
+}
+
+/* Applies a finished field. */
+static void OnlineCommit(int field) {
+  if (field == kOnlineName && s_online.name[0]) {
+    CopyString(s_net_name, sizeof s_net_name, s_online.name);
+    OnlineSave();
+  } else if (field == kOnlineAddress || field == kOnlinePort) {
+    OnlineSave();
+  } else if (field == kOnlineChat && s_online.chat[0]) {
+    if (Dkc1NetSay(s_online.chat)) {
+      char note[160];
+      snprintf(note, sizeof note, "%s: %s", s_net_name, s_online.chat);
+      Dkc1ModsNotify(note);
+    }
+    s_online.chat[0] = 0;
+  }
+}
+
+static void OnlineInput(int action, int *cur) {
+  const bool active = OnlineActive();
+  const int count = active ? kOnlineOnItems : kOnlineOffItems;
+  if (s_online.field >= 0) {
+    size_t size = 0;
+    char *text = OnlineFieldText(s_online.field, &size);
+    if (action == kDkc1ModMenuErase && text) {
+      const size_t n = strlen(text);
+      if (n) text[n - 1] = 0;
+    } else if (action == kDkc1ModMenuAccept) {
+      OnlineCommit(s_online.field);
+      s_online.field = -1;
+    } else if (action == kDkc1ModMenuBack) {
+      if (s_online.field == kOnlineName) CopyString(s_online.name, sizeof s_online.name, s_net_name);
+      s_online.field = -1;
+    } else if (action == kDkc1ModMenuUp || action == kDkc1ModMenuDown) {
+      OnlineCommit(s_online.field);
+      s_online.field = -1;
+      *cur = (*cur + (action == kDkc1ModMenuUp ? count - 1 : 1)) % count;
+    }
+    return;
+  }
+  if (action == kDkc1ModMenuBack || action == kDkc1ModMenuErase) {
+    s_menu.page = kPageMain;
+    return;
+  }
+  if (*cur >= count) *cur = 0;
+  if (action == kDkc1ModMenuUp) *cur = (*cur + count - 1) % count;
+  if (action == kDkc1ModMenuDown) *cur = (*cur + 1) % count;
+  if (action != kDkc1ModMenuAccept) return;
+  char error[96] = "";
+  s_online.message[0] = 0;
+  if (active) {
+    if (*cur == kOnlineSharedOn) {
+      if (Dkc1NetGetMode() == kDkc1NetHosting) {
+        Dkc1NetSetShared(!Dkc1NetShared());
+        OnlineSave();
+      } else {
+        snprintf(s_online.message, sizeof s_online.message, "Only the host can change this");
+      }
+    } else if (*cur == kOnlineChat) {
+      s_online.field = kOnlineChat;
+    } else if (*cur == kOnlineLeave) {
+      Dkc1NetLeave();
+      Dkc1ModsNotify("Left the online game");
+      *cur = 0;
+    }
+    return;
+  }
+  if (*cur <= kOnlinePort) {
+    s_online.field = *cur;
+  } else if (*cur == kOnlineShared) {
+    Dkc1NetSetShared(!Dkc1NetShared());
+    OnlineSave();
+  } else if (*cur == kOnlineHost) {
+    const int port = atoi(s_online.port);
+    if (Dkc1NetHost(port, s_net_name, error, sizeof error)) {
+      char note[96];
+      snprintf(note, sizeof note, "Hosting on UDP port %d%s", port,
+               Dkc1NetShared() ? ", shared world" : "");
+      Dkc1ModsNotify(note);
+      fprintf(stderr, "[net] %s\n", note);
+      *cur = 0;
+    } else {
+      snprintf(s_online.message, sizeof s_online.message, "Cannot host: %s", error);
+    }
+  } else if (*cur == kOnlineJoin) {
+    if (!s_online.address[0]) {
+      snprintf(s_online.message, sizeof s_online.message, "Type the host's address first");
+    } else if (Dkc1NetJoin(s_online.address, s_net_name, error, sizeof error)) {
+      *cur = 0;
+    } else {
+      snprintf(s_online.message, sizeof s_online.message, "Cannot join: %s", error);
+    }
+  }
+}
+
 void Dkc1ModMenuOpenRetroAchievements(void) {
 #ifdef DKC1_HAVE_RCHEEVOS
   if (!s_menu.open) Dkc1ModMenuOpen();
@@ -2631,6 +2859,7 @@ void Dkc1ModMenuOpenRetroAchievements(void) {
 }
 
 bool Dkc1ModMenuWantsText(void) {
+  if (s_menu.open && s_menu.page == kPageOnline && s_online.field >= 0) return true;
 #ifdef DKC1_HAVE_RCHEEVOS
   return s_menu.open && s_menu.page == kPageRa && s_ra.field >= 0;
 #else
@@ -2639,6 +2868,10 @@ bool Dkc1ModMenuWantsText(void) {
 }
 
 void Dkc1ModMenuText(const char *utf8) {
+  if (s_menu.open && s_menu.page == kPageOnline && s_online.field >= 0) {
+    OnlineText(utf8);
+    return;
+  }
 #ifdef DKC1_HAVE_RCHEEVOS
   if (!Dkc1ModMenuWantsText() || !utf8) return;
   char *text = s_ra.field == 0 ? s_ra.user : s_ra.password;
@@ -2660,6 +2893,7 @@ void Dkc1ModMenuOpen(void) {
 }
 void Dkc1ModMenuClose(void) {
   s_menu.open = false;
+  s_online.field = -1;
 #ifdef DKC1_HAVE_RCHEEVOS
   s_ra.field = -1;
   RaWipePassword();
@@ -2715,8 +2949,12 @@ void Dkc1ModMenuInput(int action) {
     return;
   }
 #endif
+  if (s_menu.page == kPageOnline) {
+    OnlineInput(action, cur);
+    return;
+  }
   if (action == kDkc1ModMenuErase) action = kDkc1ModMenuBack;
-  int main_ids[5];
+  int main_ids[kMainCount];
   const int main_count = MainItems(main_ids);
   int count = s_menu.page == kPageMain ? main_count
             : s_menu.page == kPageMods ? s_mod_count
@@ -2733,6 +2971,7 @@ void Dkc1ModMenuInput(int action) {
     const int id = main_ids[*cur];
     if (id == kMainContinue) s_menu.open = false;
     else if (id == kMainMods) s_menu.page = kPageMods;
+    else if (id == kMainOnline) OnlineOpen();
 #ifdef DKC1_HAVE_RCHEEVOS
     else if (id == kMainRa) RaOpen();
 #endif
@@ -2851,6 +3090,8 @@ static void DrawBadge(const char *key, int x, int y) {
     }
 }
 
+#endif
+
 static void DrawTextField(int x, int y, int w, const char *label,
                           const char *value, bool secret, bool selected,
                           bool editing) {
@@ -2877,6 +3118,7 @@ static void DrawTextField(int x, int y, int w, const char *label,
   DrawText(start, fx + 3, y, kMenuText, 1);
 }
 
+#ifdef DKC1_HAVE_RCHEEVOS
 static void DrawRaPage(void) {
   const int w = s_canvas.w, h = s_canvas.h;
   const int panel_w = w - 16 < 320 ? w - 16 : 320;
@@ -3060,6 +3302,105 @@ static void DrawPopup(bool advance) {
 }
 #endif
 
+/* Where a player is, for the player list. */
+static void OnlineWhere(const Dkc1NetPlayerState *st, bool known, char *out, size_t size) {
+  if (!known) { snprintf(out, size, "..."); return; }
+  if (!st->in_level) { snprintf(out, size, "Not in a level"); return; }
+  const EntranceInfo *e = FindEntrance(st->entrance & 0xff);
+  if (e && e->name[0]) snprintf(out, size, "%s", e->name);
+  else snprintf(out, size, "Level $%02X", st->entrance & 0xff);
+}
+
+static void DrawOnlinePage(void) {
+  const int w = s_canvas.w, h = s_canvas.h;
+  const int panel_w = w - 16 < 320 ? w - 16 : 320;
+  const int x0 = (w - panel_w) / 2, y0 = 8, panel_h = h - 16;
+  FillRect(x0, y0, panel_w, panel_h, kMenuBg);
+  FillRect(x0, y0, panel_w, 1, kMenuHi);
+  FillRect(x0, y0 + panel_h - 1, panel_w, 1, kMenuHi);
+  const int tx = x0 + 8, max_width = panel_w - 16;
+  int y = y0 + 5;
+  DrawText("Online", tx, y, kMenuHi, 1);
+  const Dkc1NetMode mode = Dkc1NetGetMode();
+  char line[200];
+  if (mode == kDkc1NetOff) snprintf(line, sizeof line, "Offline");
+  else if (mode == kDkc1NetConnecting) snprintf(line, sizeof line, "Connecting...");
+  else if (mode == kDkc1NetHosting) snprintf(line, sizeof line, "Hosting, port %s", s_online.port);
+  else snprintf(line, sizeof line, "Player %d", Dkc1NetLocalId() + 1);
+  const int lw = TextWidth(line, 1);
+  DrawText(line, x0 + panel_w - 8 - lw, y, kMenuText, 1);
+  y += 16;
+  const int cur = s_menu.cursor[kPageOnline];
+  const bool shared = Dkc1NetShared();
+  if (mode == kDkc1NetOff) {
+    DrawTextField(tx, y, max_width, "Name", s_online.name, false,
+                  cur == kOnlineName, s_online.field == kOnlineName);
+    y += 16;
+    DrawTextField(tx, y, max_width, "Address", s_online.address, false,
+                  cur == kOnlineAddress, s_online.field == kOnlineAddress);
+    y += 16;
+    DrawTextField(tx, y, max_width, "Port", s_online.port, false,
+                  cur == kOnlinePort, s_online.field == kOnlinePort);
+    y += 18;
+    DrawText(cur == kOnlineShared ? ">" : " ", tx, y, kMenuHi, 1);
+    int lx = DrawCheckbox(tx + 10, y, shared, cur == kOnlineShared ? kMenuHi : kMenuText);
+    DrawText("Shared world (when you host)", lx, y, cur == kOnlineShared ? kMenuHi : kMenuText, 1);
+    y += 12;
+    WrapText("Level progress, defeated enemies and taken items are shared "
+             "by everyone in the game.", tx + 10, y, max_width - 10, 2, kMenuDim);
+    y += 24;
+    DrawText(cur == kOnlineHost ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawText("Host a game", tx + 10, y, cur == kOnlineHost ? kMenuHi : kMenuText, 1);
+    y += 13;
+    DrawText(cur == kOnlineJoin ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawText("Join the address above", tx + 10, y, cur == kOnlineJoin ? kMenuHi : kMenuText, 1);
+    y += 15;
+    if (s_online.message[0]) WrapText(s_online.message, tx, y, max_width, 2, kMenuErr);
+    else WrapText("Up to 16 players. The host forwards its UDP port on the "
+                  "router; the others type its address.", tx, y, max_width, 2, kMenuDim);
+  } else {
+    DrawText(cur == kOnlineSharedOn ? ">" : " ", tx, y, kMenuHi, 1);
+    const uint32_t c = cur == kOnlineSharedOn ? kMenuHi : kMenuText;
+    int lx = DrawCheckbox(tx + 10, y, shared, c);
+    DrawText(mode == kDkc1NetHosting ? "Shared world" : "Shared world (set by the host)", lx, y, c, 1);
+    y += 14;
+    DrawTextField(tx, y, max_width, "Chat", s_online.chat, false,
+                  cur == kOnlineChat, s_online.field == kOnlineChat);
+    y += 16;
+    DrawText(cur == kOnlineLeave ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawText("Leave", tx + 10, y, cur == kOnlineLeave ? kMenuHi : kMenuText, 1);
+    y += 14;
+    if (s_online.message[0]) {
+      WrapText(s_online.message, tx, y, max_width, 1, kMenuErr);
+      y += 11;
+    }
+    FillRect(tx, y + 2, max_width, 1, kMenuDim);
+    y += 6;
+    /* Players: two columns of eight. */
+    const int col_w = max_width / 2;
+    int shown = 0;
+    for (int i = 0; i < kDkc1NetMaxPlayers; i++) {
+      const Dkc1NetPeer *p = Dkc1NetGetPeer(i);
+      if (!p) continue;
+      const bool me = i == Dkc1NetLocalId();
+      const Dkc1NetPlayerState *st = me ? &s_net_local : &p->state;
+      char where[64];
+      OnlineWhere(st, me || p->has_state, where, sizeof where);
+      const int cx = tx + (shown / 8) * col_w, cy = y + (shown % 8) * 11;
+      snprintf(line, sizeof line, "%d %s%s", i + 1, p->name, me ? "*" : "");
+      DrawText(line, cx, cy, 0x00000000u | kGhostColors[i], 1);
+      const int nw = TextWidth(line, 1) + 6;
+      CopyString(line, sizeof line, where);
+      line[FitText(line, col_w - nw - 4)] = 0;
+      DrawText(line, cx + nw, cy, kMenuDim, 1);
+      shown++;
+    }
+  }
+  WrapText(s_online.field >= 0 ? "Type, then Enter   Esc: stop editing"
+                               : "A/Enter: select   B: back",
+           tx, y0 + panel_h - 14, max_width, 1, kMenuDim);
+}
+
 static void DrawMenu(void) {
   const int w = s_canvas.w, h = s_canvas.h;
   const int panel_w = w < 248 ? w - 8 : 240;
@@ -3078,9 +3419,18 @@ static void DrawMenu(void) {
     char mods_label[64];
     snprintf(mods_label, sizeof mods_label, "Mods (%d of %d enabled)",
              Dkc1ModsEnabledCount(), s_mod_count);
-    const char *names[5] = {"Continue", mods_label, "RetroAchievements",
-                            "Reload mods", "Open mods folder"};
-    int ids[5];
+    char online_label[64];
+    const Dkc1NetMode net = Dkc1NetGetMode();
+    int players = 0;
+    for (int i = 0; i < kDkc1NetMaxPlayers; i++) players += Dkc1NetGetPeer(i) != NULL;
+    if (net == kDkc1NetOff) snprintf(online_label, sizeof online_label, "Online");
+    else if (net == kDkc1NetConnecting) snprintf(online_label, sizeof online_label, "Online (connecting)");
+    else snprintf(online_label, sizeof online_label, "Online (%d player%s%s)", players,
+                  players == 1 ? "" : "s", Dkc1NetShared() ? ", shared" : "");
+    const char *names[kMainCount] = {"Continue", mods_label, online_label,
+                                     "RetroAchievements", "Reload mods",
+                                     "Open mods folder"};
+    int ids[kMainCount];
     const int n = MainItems(ids);
     for (int i = 0; i < n; i++) {
       const bool sel = s_menu.cursor[kPageMain] == i;
@@ -3099,6 +3449,10 @@ static void DrawMenu(void) {
     return;
   }
 #endif
+  if (s_menu.page == kPageOnline) {
+    DrawOnlinePage();
+    return;
+  }
   if (s_menu.page == kPageMods) {
     DrawText("MODS", tx, y, kMenuHi, 2);
     y += 26;

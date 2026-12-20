@@ -464,6 +464,10 @@ states after 1500 frames. Switches, all default-off:
 - `DKC1_MODS_CONSOLE="cmd;cmd"` plus `DKC1_MODS_CONSOLE_FRAME=N` now also work
   in the desktop host. They run console commands at host frame N and echo the
   console log to stderr as `[console]` lines.
+- `DKC1_NET_HOST=<port>` / `DKC1_NET_JOIN=<addr[:port]>` /
+  `DKC1_NET_NAME` / `DKC1_NET_SHARED=1` start online play at launch (desktop
+  and headless; with `DKC1_SCRIPT` two headless runs can play the same route
+  together). Shared world logs `[net] shared:` lines for every applied change.
 - `DKC1_RA_DEBUG=1` saves the RetroAchievements definitions and a
   per-frame trigger state log under `<user dir>/ra-debug/`. Default off.
 - `DKC1_MODS_MENU` plus `DKC1_MODS_MENU_FRAME` replay overlay-menu keys in the

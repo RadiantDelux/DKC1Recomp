@@ -1,5 +1,5 @@
 -- name: Online play
--- description: Play alongside up to 3 friends over the internet: their Kongs appear as ghosts in your level. Console: /host, /join, /say, /players, /name, /leave.
+-- description: Console commands for online play (up to 16 players; the in-game menu has an Online page too): /host, /join, /say, /players, /name, /leave.
 -- author: DKC1Recomp
 -- version: 1.0
 
