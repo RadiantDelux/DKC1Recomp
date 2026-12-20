@@ -17,6 +17,7 @@
 #include "dkc1_script.h"
 #include "dkc1_video.h"
 #include "dkc1_mods.h"
+#include "dkc1_achievements.h"
 #include "input_playback.h"
 #include "desktop_audio_rate.h"
 #include "desktop_rewind.h"
@@ -241,6 +242,93 @@ static int s_metal_presenter_active;
 static int s_gl_presenter;
 static long s_host_frame;
 static long s_smoke_test_frames;
+/* Test hook, as in the headless runner: DKC1_MODS_CONSOLE runs ';'-separated
+ * console commands after host frame DKC1_MODS_CONSOLE_FRAME (default 1) and
+ * leaves the console open. Off unless set. */
+static long s_console_test_frame;
+
+/* Test hooks for overlay QA (off unless set):
+ *   DKC1_MODS_MENU opens the overlay menu at host frame DKC1_MODS_MENU_FRAME
+ *   (default 1) and replays u/d/l/r/a/b/x (x = erase); "[text]" types text
+ *   into a menu text field.
+ *   DKC1_CAPTURE_TICKS="n,m" with DKC1_CAPTURE_PREFIX writes the presented
+ *   image as PPM at those host loop iterations (they keep counting while
+ *   the menu holds the game). DKC1_TEST_MAX_TICKS quits after that many. */
+static long s_menu_test_frame, s_loop_tick;
+
+static void RunMenuTestKeys(void) {
+  const char *keys = getenv("DKC1_MODS_MENU");
+  if (!keys || !*keys) return;
+  Dkc1ModMenuOpen();
+  for (const char *k = keys; *k; k++) {
+    if (*k == '[') {
+      char text[128];
+      size_t n = strcspn(k + 1, "]");
+      if (n >= sizeof text) n = sizeof text - 1;
+      memcpy(text, k + 1, n);
+      text[n] = 0;
+      Dkc1ModMenuText(text);
+      k += n + (k[n + 1] == ']' ? 1 : 0);
+      continue;
+    }
+    const int action = *k == 'u' ? kDkc1ModMenuUp : *k == 'd' ? kDkc1ModMenuDown
+                     : *k == 'l' ? kDkc1ModMenuLeft : *k == 'r' ? kDkc1ModMenuRight
+                     : *k == 'a' ? kDkc1ModMenuAccept : *k == 'b' ? kDkc1ModMenuBack
+                     : *k == 'x' ? kDkc1ModMenuErase : -1;
+    if (action >= 0) Dkc1ModMenuInput(action);
+  }
+}
+
+static void CaptureTestFrame(void) {
+  const char *max_ticks = getenv("DKC1_TEST_MAX_TICKS");
+  if (max_ticks && *max_ticks && s_loop_tick >= atol(max_ticks)) s_running = 0;
+  const char *ticks = getenv("DKC1_CAPTURE_TICKS");
+  const char *prefix = getenv("DKC1_CAPTURE_PREFIX");
+  if (!ticks || !*ticks || !prefix || !*prefix) return;
+  bool hit = false;
+  for (const char *p = ticks; *p;) {
+    if (atol(p) == s_loop_tick) hit = true;
+    p += strcspn(p, ",");
+    if (*p == ',') p++;
+  }
+  if (!hit) return;
+  char path[PATH_MAX];
+  snprintf(path, sizeof path, "%s%06ld.ppm", prefix, s_loop_tick);
+  FILE *f = fopen(path, "wb");
+  if (!f) return;
+  fprintf(f, "P6\n%d %d\n255\n", s_width, kDkc1VideoHeight);
+  for (int y = 0; y < kDkc1VideoHeight; y++)
+    for (int x = 0; x < s_width; x++) {
+      const uint8_t *px = s_pixels + ((size_t)y * s_width + x) * 4;
+      const uint8_t rgb[3] = {px[2], px[1], px[0]};
+      fwrite(rgb, 1, 3, f);
+    }
+  fclose(f);
+  fprintf(stderr, "[capture] %s\n", path);
+#if defined(_WIN32) || defined(__linux__)
+  if (s_gl_presenter) {
+    snprintf(path, sizeof path, "%swin_%06ld.ppm", prefix, s_loop_tick);
+    Dkc1WindowsGraphicsCaptureNext(path);
+  }
+#endif
+}
+
+static void RunConsoleTestCommands(void) {
+  const char *console = getenv("DKC1_MODS_CONSOLE");
+  if (!console || !*console) return;
+  Dkc1ModConsoleOpen();
+  char line[128];
+  for (const char *p = console; *p;) {
+    size_t n = strcspn(p, ";");
+    if (n >= sizeof line) n = sizeof line - 1;
+    memcpy(line, p, n);
+    line[n] = 0;
+    Dkc1ModConsoleText(line);
+    Dkc1ModConsoleKey(kDkc1ConsoleEnter);
+    p += strcspn(p, ";");
+    if (*p == ';') p++;
+  }
+}
 static int s_reanchor_pacer;
 static double s_present_fps;
 static double s_audio_pacing_fps = 60.0;
@@ -1187,11 +1275,32 @@ static void PreparePresentation(void) {
       s_display_pixels,(size_t)s_width*kDkc1VideoHeight);
   if (!display) display=s_pixels;
 #if defined(_WIN32) || defined(__linux__)
+  /* The flat OpenGL display draws overlay icons at window resolution; any
+   * other path keeps them in the frame (applies from the next overlay). */
+  Dkc1ModsSetHiresSprites(s_gl_presenter && s_graphics.display == kDkc1DisplayFlat);
   if (s_gl_presenter) {
+    const Dkc1OverlaySprite *overlay = NULL;
+    const int count = Dkc1ModsOverlaySprites(&overlay);
+    Dkc1GlSprite sprites[32];
+    int n = 0;
+    for (int i = 0; i < count && n < 32; i++) {
+      sprites[n].px = overlay[i].px;
+      sprites[n].w = overlay[i].w;
+      sprites[n].h = overlay[i].h;
+      sprites[n].x = overlay[i].x;
+      sprites[n].y = overlay[i].y;
+      sprites[n].size = overlay[i].size;
+      sprites[n].clip_y0 = overlay[i].clip_y0;
+      sprites[n].clip_y1 = overlay[i].clip_y1;
+      n++;
+    }
+    Dkc1WindowsGraphicsSetSprites(sprites, n);
     Dkc1WindowsGraphicsDraw((const uint32_t *)display,s_width,kDkc1VideoHeight,
                            PresentationWidth(),&s_graphics);
     return;
   }
+#else
+  Dkc1ModsSetHiresSprites(false);
 #endif
   if (s_metal_presenter_active) {
     Dkc1MacPresentationFrameInfo info = {
@@ -1814,6 +1923,7 @@ static void QuickLoad(void) {
       ModStatePath(mods, sizeof mods);
       Dkc1ModsLoadState(mods);
     }
+    Dkc1AchievementsStateLoaded();
     Dkc1DrawPpuFrame();
     Present();
   }
@@ -2062,9 +2172,20 @@ static void OverlayMenuClosed(void) {
   s_reanchor_pacer = 1;
 }
 
+/* Text input runs while the console or a menu text field takes typing. */
+static void SyncTextInput(void) {
+  const bool want = Dkc1ModConsoleIsOpen() || Dkc1ModMenuWantsText();
+  if (want && !SDL_IsTextInputActive()) {
+    SDL_StartTextInput();
+  } else if (!want && SDL_IsTextInputActive()) {
+    SDL_StopTextInput();
+  }
+}
+
 static void OverlayMenuInput(int action) {
   Dkc1ModMenuInput(action);
   if (!Dkc1ModMenuIsOpen()) OverlayMenuClosed();
+  SyncTextInput();
 }
 
 static void OpenPauseMenu(int graphics_page) {
@@ -2168,6 +2289,19 @@ static bool HandleConsoleKey(SDL_Scancode scancode, SDL_Keycode key) {
 }
 
 static void HandleKey(SDL_Keycode key, SDL_Keymod mod) {
+  if (Dkc1ModMenuIsOpen() && Dkc1ModMenuWantsText()) {
+    /* Typed characters arrive as SDL_TEXTINPUT; only editing keys here. */
+    switch (key) {
+      case SDLK_RETURN: case SDLK_KP_ENTER: OverlayMenuInput(kDkc1ModMenuAccept); break;
+      case SDLK_TAB: OverlayMenuInput(kDkc1ModMenuDown); break;
+      case SDLK_UP: OverlayMenuInput(kDkc1ModMenuUp); break;
+      case SDLK_DOWN: OverlayMenuInput(kDkc1ModMenuDown); break;
+      case SDLK_BACKSPACE: OverlayMenuInput(kDkc1ModMenuErase); break;
+      case SDLK_ESCAPE: OverlayMenuInput(kDkc1ModMenuBack); break;
+      default: break;
+    }
+    return;
+  }
   if (Dkc1ModMenuIsOpen()) {
     switch (key) {
       case SDLK_UP: OverlayMenuInput(kDkc1ModMenuUp); return;
@@ -2324,6 +2458,11 @@ void Dkc1MacMenuCommand(int command) {
     case kDkc1MacMenuExportRepro:
       ExportRepro();
       return;
+    case kDkc1MacMenuRetroAchievements:
+      OpenOverlayMenu();
+      Dkc1ModMenuOpenRetroAchievements();
+      SyncTextInput();
+      return;
     case kDkc1MacMenuToggleBabyKong:
       /* Removed: Baby Kong (Kiddy) is no longer offered; the menu item is
        * gone, so this is unreachable. */
@@ -2444,7 +2583,8 @@ static void PollEvents(void) {
           HandleKey(event.key.keysym.sym, event.key.keysym.mod);
         break;
       case SDL_TEXTINPUT:
-        Dkc1ModConsoleText(event.text.text);
+        if (Dkc1ModConsoleIsOpen()) Dkc1ModConsoleText(event.text.text);
+        else if (Dkc1ModMenuWantsText()) Dkc1ModMenuText(event.text.text);
         break;
       case SDL_CONTROLLERBUTTONDOWN:
         if (Dkc1ModMenuIsOpen()) {
@@ -2498,6 +2638,7 @@ static void PollEvents(void) {
 }
 
 static void Cleanup(uint8_t *rom) {
+  Dkc1AchievementsShutdown();
   Dkc1ModsShutdown();
 #ifdef _WIN32
   Dkc1WindowsDetach();
@@ -2634,6 +2775,10 @@ int main(int argc, char **argv) {
     return 2;
   }
 
+#ifndef DKC1_DIXIE_VARIANT
+  /* Before the MSU-1 mute patch: achievements identify the stock ROM. */
+  Dkc1AchievementsHashRom(rom, rom_size);
+#endif
   char *music_pack_path = ConfiguredMusicPackPath();
   if (music_pack_path) {
     s_msu1 = Dkc1Msu1Open(music_pack_path, rom_error, sizeof rom_error);
@@ -2741,6 +2886,7 @@ int main(int argc, char **argv) {
     mods.rumble = ModRumble;
     mods.watch_files = true;
     Dkc1ModsInit(&mods);
+    Dkc1AchievementsInit(user_dir);
   }
 
   /* Baby Kong was removed from the Mods menu (Dixie Kong Country is the only
@@ -2797,6 +2943,18 @@ int main(int argc, char **argv) {
       long frames = strtol(smoke, &end, 10);
       if (end && !*end && frames > 0)
         s_smoke_test_frames = frames;
+    }
+    const char *menu_keys = getenv("DKC1_MODS_MENU");
+    if (menu_keys && *menu_keys) {
+      const char *at = getenv("DKC1_MODS_MENU_FRAME");
+      s_menu_test_frame = at && *at ? atol(at) : 1;
+      if (s_menu_test_frame < 1) s_menu_test_frame = 1;
+    }
+    const char *console = getenv("DKC1_MODS_CONSOLE");
+    if (console && *console) {
+      const char *at = getenv("DKC1_MODS_CONSOLE_FRAME");
+      s_console_test_frame = at && *at ? atol(at) : 1;
+      if (s_console_test_frame < 1) s_console_test_frame = 1;
     }
   }
   s_width = Dkc1VideoWidth();
@@ -2883,6 +3041,7 @@ int main(int argc, char **argv) {
       if (!s_running)
         break;
       if (s_paused && !s_step_once) {
+        Dkc1AchievementsIdle();
         s_reanchor_pacer = 1;
         Present();
         SDL_Delay(16);
@@ -2933,6 +3092,9 @@ int main(int argc, char **argv) {
       /* The game waits while the overlay menu is open; keep presenting so
        * the menu redraws. */
       Dkc1ModsRedrawOverlay();
+      Dkc1AchievementsIdle();
+      s_loop_tick++;
+      CaptureTestFrame();
       Present();
       SDL_Delay(16);
       s_reanchor_pacer = 1;
@@ -2985,6 +3147,7 @@ int main(int argc, char **argv) {
       s_rewinding = 0;
       ReconcileHostTimeline();
       ReanchorRecorder();
+      Dkc1AchievementsStateLoaded();
     }
     for (int subframe = 0; subframe < (s_fast_forward ? 3 : 1); subframe++) {
     CaptureRewind();
@@ -2999,6 +3162,13 @@ int main(int argc, char **argv) {
     Dkc1StompProbeCapture(&s_stomp_probe, g_ram);
     RtlRunFrame(input);
     Dkc1ModsAfterFrame();
+    Dkc1AchievementsFrame();
+    if (s_console_test_frame && s_host_frame + 1 == s_console_test_frame)
+      RunConsoleTestCommands();
+    if (s_menu_test_frame && s_host_frame + 1 == s_menu_test_frame) {
+      RunMenuTestKeys();
+      SyncTextInput();
+    }
     if (Dkc1StompProbeAccepted(&s_stomp_probe, g_ram))
       PulseStompHaptic();
     ObserveMsu1MusicState();
@@ -3060,6 +3230,8 @@ int main(int argc, char **argv) {
     work_profile.title = phase_end - phase_start;
     phase_start = phase_end;
     Dkc1ModsDrawOverlay();
+    s_loop_tick++;
+    CaptureTestFrame();
     /* Upload and encode while the target still has several milliseconds of
      * lead. Only the lightweight drawable submission remains after the final
      * display-link wait. */

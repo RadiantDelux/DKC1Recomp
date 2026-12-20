@@ -13,6 +13,16 @@ void Dkc1WindowsUpdateHapticsMenu(int enabled);
 bool Dkc1WindowsGraphicsInit(SDL_Window *window);
 void Dkc1WindowsGraphicsDraw(const uint32_t *pixels,int w,int h,int display_width,
                              const Dkc1GraphicsSettings *settings);
+/* Overlay icons drawn after the final pass at window resolution, in frame
+ * pixels (see Dkc1OverlaySprite in dkc1_mods.h). Only the flat display uses
+ * them; the list is read during the next Dkc1WindowsGraphicsDraw. */
+typedef struct {
+  const uint32_t *px; /* straight-alpha 0xAARRGGBB, w * h */
+  int w, h, x, y, size, clip_y0, clip_y1;
+} Dkc1GlSprite;
+void Dkc1WindowsGraphicsSetSprites(const Dkc1GlSprite *sprites, int count);
+/* Test only: write the next drawn window image to path as binary PPM. */
+void Dkc1WindowsGraphicsCaptureNext(const char *path);
 void Dkc1WindowsGraphicsSwap(void);
 void Dkc1WindowsGraphicsClose(void);
 int Dkc1WindowsGraphicsTest(void);

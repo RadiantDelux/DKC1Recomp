@@ -21,6 +21,10 @@ Exact revisions, uses and complete license texts are recorded under
   numeric Donkey animation identifiers and semantic names, cross-checked at
   revision `c2080f40469c716923f550706509a0d354229841`. The disassembly itself,
   its comments, and ROM-derived assembly are not copied into this repository.
+- The desktop hosts include an unmodified subset of RetroAchievements'
+  `rcheevos` v12.5.0 (MIT), commit `1433173220a7eaede6a9ed7a18e94117be1821e0`,
+  in [`third_party/rcheevos/`](third_party/rcheevos/README.md) with its
+  license text. Linux links the system libcurl; Windows uses WinHTTP.
 - Portions of the host integration follow the MIT-licensed DKC2Recomp project.
   This includes the CRT/filter models, translated Reconstruct/CRT shaders,
   audio drift model, and input/refresh/rewind designs. The DKC2 license notice

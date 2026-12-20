@@ -242,22 +242,24 @@
     },
     {
       "id": "aquatic-shadow-native-boundary",
-      "status": "open",
+      "status": "fixed",
       "summary": "Aquatic BG1 shadow chunks overwrite native-edge pixels; an opt-in pixel-boundary/live-scroll candidate removes the measured defect. Wall adjacency remains experimental and whole-game promotion is pending.",
       "repro": "build/reviews/aquatic-widescreen-20260906/inputs/exact-underwater-live.state; controller-only fresh entry from the preserved map root",
       "evidence": "docs/WIDESCREEN_AQUATIC_BACKPORTS.md; build/repros/aquatic-backports-20260906/validation-summary.json",
       "expected": "Preserve every native pixel, align shadow X with the live scanline, and extend only source-proven wall patterns after all promotion gates pass.",
-      "first_seen": "2026-09-06"
+      "first_seen": "2026-09-06",
+      "fixed_note": "2026-12-20: DKC1_WS_PIXEL_BOUNDARIES and DKC1_WS_LIVE_SCROLL are on by default (\"0\" rolls back). A 40-level sweep with 160 saved-state native oracles found 3578 wrong native-centre pixels in Coral Capers, Poison Pond, Croctopus Chase, Clam City and Blackout Basement with the old default and none with the new one; every level's WRAM hash is unchanged. Wall adjacency stays opt-in. See docs/WIDESCREEN_AQUATIC_DEFAULTS.md."
     },
     {
       "id": "aquatic-upward-cache-flash",
-      "status": "open",
+      "status": "fixed",
       "summary": "Croctopus Chase briefly blacks both margins when upward scrolling leaves the host cache window. The opt-in scroll-rebase candidate now rebuilds the calibrated frame, including the HDMA native guard row; whole-game promotion remains pending.",
       "repro": "recipes/croctopus-cache-crossing.json from the immutable map root documented in docs/WIDESCREEN_WATER_FLASH.md; exact turn frames 314683 and 314804",
       "expected": "Keep calibrated scenery visible across cache boundaries without changing the native center, guest state, or the existing cartridge activation gate.",
       "first_seen": "2026-09-06",
       "evidence": "docs/WIDESCREEN_WATER_FLASH.md; build/repros/host-adoption-20260906/validation/report.json",
-      "mitigation_note": "DKC1_WS_SCROLL_REBASE=1 enables the candidate. Both upward-boundary flashes disappear in the 420-frame turn route; 342/308-pixel runs repeat three times and all five guest-memory hashes plus accepted-center hashes match the disabled build on turn, supplied-state, and clean-entry routes. Live before/after windows and a 1980-frame fresh-entry traversal are preserved. The complete 40-entrance floor remains unavailable."
+      "mitigation_note": "DKC1_WS_SCROLL_REBASE=1 enables the candidate. Both upward-boundary flashes disappear in the 420-frame turn route; 342/308-pixel runs repeat three times and all five guest-memory hashes plus accepted-center hashes match the disabled build on turn, supplied-state, and clean-entry routes. Live before/after windows and a 1980-frame fresh-entry traversal are preserved. The complete 40-entrance floor remains unavailable.",
+      "fixed_note": "2026-12-20: DKC1_WS_SCROLL_REBASE is on by default (\"0\" rolls back) after the 40-level sweep showed unchanged guest state and no new black margins. The flash route itself was not replayed again. See docs/WIDESCREEN_AQUATIC_DEFAULTS.md."
     },
     {
       "id": "coral-capers-populated-wall-seam",

@@ -53,7 +53,7 @@ static const Field fields[]={
   * is always black bars, so it is not offered. */
  F(aspect,"Aspect ratio","4:3|-|16:9",0,2,3),
  F(audio_enabled,"Audio","Muted|Enabled",0,1,3),F(volume,"Volume",NULL,0,100,3),
- F(state_slot,"Save-state slot","Slot 1|Slot 2|Slot 3|Slot 4|Slot 5",0,4,3),F(aquatic_fixes,"Aquatic fixes (restart)","Off|Experimental opt-in",0,1,3)
+ F(state_slot,"Save-state slot","Slot 1|Slot 2|Slot 3|Slot 4|Slot 5",0,4,3),F(aquatic_fixes,"Wall extrapolation (restart)","Off|Experimental opt-in",0,1,3)
 };
 #undef F
 static void ConfigPath(void){
@@ -94,8 +94,10 @@ void Dkc1MacLoadGraphics(Dkc1GraphicsSettings *s){
  const char *keys[]={"DKC1_RECONSTRUCT_MODE","DKC1_RECONSTRUCT_STRENGTH","DKC1_RECONSTRUCT_SOFTNESS","DKC1_RECONSTRUCT_SHADING"};
  int *values[]={&s->reconstruct_mode,&s->strength,&s->softness,&s->shading};for(int i=0;i<4;i++)if((v=getenv(keys[i])))*values[i]=atoi(v);
  Dkc1GraphicsClamp(s);
- const char *flags[]={"DKC1_WS_PIXEL_BOUNDARIES","DKC1_WS_LIVE_SCROLL","DKC1_WS_SCROLL_REBASE","DKC1_WS_WALL_ADJACENCY","DKC1_WS_WALL_SEAMS"};
- for(int i=0;i<5;i++)if(!getenv(flags[i]))_putenv_s(flags[i],s->aquatic_fixes?"1":"0");
+ /* Pixel boundaries, live scroll and scroll rebase are on by default in the
+    shared adapter; this setting only opts into the wall extrapolation. */
+ const char *flags[]={"DKC1_WS_WALL_ADJACENCY","DKC1_WS_WALL_SEAMS"};
+ for(int i=0;i<2;i++)if(!getenv(flags[i]))_putenv_s(flags[i],s->aquatic_fixes?"1":"0");
 }
 static void Defaults(Dkc1Controls *c){
  memset(c,0,sizeof *c);c->source[0]=3;
@@ -213,6 +215,7 @@ void Dkc1MacInstallMenu(void){
  HMENU colors=Sub(view,L"Phosphor &colors");const wchar_t *colorNames[]={L"Raw",L"CRT",L"Composite",L"Trinitron"};for(int i=0;i<4;i++)Add(colors,kDkc1MacMenuScreenRaw+i,colorNames[i]);
  HMENU layers=Sub(view,L"&Layers");const wchar_t *layerNames[]={L"Composite",L"BG1",L"BG2",L"BG3",L"Sprites"};for(int i=0;i<5;i++)Add(layers,kDkc1MacMenuLayerComposite+i,layerNames[i]);Add(view,kDkc1MacMenuProvenance,L"Provenance\tF1");
  Add(mods,kDkc1MacMenuToggleDixie,L"&Dixie Kong Country");
+ Add(mods,kDkc1MacMenuRetroAchievements,L"&RetroAchievements...");
  Add(music,kDkc1MacMenuChooseMusicPack,L"Choose &MSU-1 music pack...");Add(music,kDkc1MacMenuDisableMusicPack,L"&Disable replacement music");
  ThemeMenu(s_menu,1);SetMenu(s_window,s_menu);DrawMenuBar(s_window);
 }
@@ -264,7 +267,7 @@ static void FillPanel(void){
  const char *pages[]={"Game","Graphics","CRT","Settings","Controls","Assist","Mods / Music","Credits"};for(int i=0;i<8;i++)Child("BUTTON",pages[i],1000+i,12+i*102,12,100,32,BS_PUSHBUTTON|WS_TABSTOP);
  Child("BUTTON","Resume Game",1100,12,656,180,34,BS_PUSHBUTTON|WS_TABSTOP);Child("BUTTON","Close panel",1101,206,656,150,34,BS_PUSHBUTTON|WS_TABSTOP);
  if(s_page>=1&&s_page<=3){int row=0;for(size_t i=0;i<sizeof fields/sizeof *fields;i++)if(fields[i].page==s_page){const Field *f=&fields[i];int y=65+row++*48;Child("STATIC",f->label,0,22,y+5,255,24,0);Choice(2000+(int)i,280,y,400,f->options,f->low,f->high,*(int*)((char*)s_graphics+f->offset));}
-  if(s_page==3)Child("STATIC","Aquatic fixes are experimental and apply after restart. Defaults remain off.",0,22,480,790,40,0);
+  if(s_page==3)Child("STATIC","Wall extrapolation is experimental, off by default, and applies after restart.",0,22,480,790,40,0);
  }else if(s_page==0){
   Child("STATIC",Dkc1MacHostStatus(),0,22,75,780,60,0);Child("BUTTON","Quick Save (selected slot)",1200,22,160,290,38,BS_PUSHBUTTON);Child("BUTTON","Quick Load (selected slot)",1201,330,160,290,38,BS_PUSHBUTTON);Child("BUTTON","Quit to desktop",1202,22,220,290,38,BS_PUSHBUTTON);
  }else if(s_page==4){

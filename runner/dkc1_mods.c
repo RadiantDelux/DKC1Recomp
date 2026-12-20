@@ -3,6 +3,7 @@
 #ifdef DKC1_HAVE_LUA
 
 #include "dkc1_mods.h"
+#include "dkc1_achievements.h"
 
 #include "dkc1_game_font.h"
 #include "dkc1_mod_font.h"
@@ -285,7 +286,13 @@ static uint16_t Read16(uint32_t off) {
                     (g_ram[(off + 1) & 0x1ffff] << 8));
 }
 
+/* Every mod write to game memory counts here, so RetroAchievements can wait
+ * while a mod changes the game (runner/dkc1_achievements.c). */
+static uint32_t s_game_writes;
+uint32_t Dkc1ModsGameWriteCount(void) { return s_game_writes; }
+
 static void Write16(uint32_t off, uint16_t v) {
+  s_game_writes++;
   g_ram[off & 0x1ffff] = (uint8_t)v;
   g_ram[(off + 1) & 0x1ffff] = (uint8_t)(v >> 8);
 }
@@ -1463,6 +1470,7 @@ static int L_ReadU24(lua_State *L) {
   return 1;
 }
 static int L_WriteU8(lua_State *L) {
+  s_game_writes++;
   g_ram[CheckWram(L, 1, 1)] = (uint8_t)luaL_checkinteger(L, 2);
   return 0;
 }
@@ -1481,6 +1489,7 @@ static int L_WriteBytes(lua_State *L) {
   size_t n;
   const char *s = luaL_checklstring(L, 2, &n);
   const uint32_t o = CheckWram(L, 1, (int)n);
+  s_game_writes++;
   memcpy(g_ram + o, s, n);
   return 0;
 }
@@ -1771,6 +1780,7 @@ static int L_Spawn(lua_State *L) {
   else if (!s_session.active || !g_ram[0x00d5]) why = "not in a level";
   else if (x < 0 || x > 0xffff || y < -0x8000 || y > 0xffff) why = "position out of range";
   if (!why) {
+    s_game_writes++;
     const int slot = Dkc1SpawnActor(init, (uint16_t)x, (uint16_t)y);
     if (slot >= 0) {
       lua_pushinteger(L, slot);
@@ -2491,14 +2501,155 @@ static void RegisterApi(lua_State *L) {
 /* ------------------------------------------------------------------------ */
 /* Mods menu                                                                 */
 
-enum { kPageMain, kPageMods, kPageOptions };
+enum { kPageMain, kPageMods, kPageOptions, kPageRa };
 
 static struct {
   bool open;
   int page;
-  int cursor[3];
+  int cursor[4];
   int mod; /* index whose options are shown */
 } s_menu;
+
+/* Main page entries; RetroAchievements only in builds that have it. */
+enum { kMainContinue, kMainMods, kMainRa, kMainReload, kMainFolder };
+
+static int MainItems(int *ids) {
+  int n = 0;
+  ids[n++] = kMainContinue;
+  ids[n++] = kMainMods;
+#ifdef DKC1_HAVE_RCHEEVOS
+  ids[n++] = kMainRa;
+#endif
+  ids[n++] = kMainReload;
+  if (s_config.open_folder) ids[n++] = kMainFolder;
+  return n;
+}
+
+#ifdef DKC1_HAVE_RCHEEVOS
+/* RetroAchievements page: a login form while logged out, otherwise the
+ * progress summary and the achievement list. */
+enum { kRaMaxRows = 320 };
+static struct {
+  int field; /* -1 none, 0 user name, 1 password */
+  char user[64];
+  char password[128];
+  char message[96];
+  Dkc1RaRow rows[kRaMaxRows];
+  int row_count;
+  int first; /* first item drawn */
+  bool was_logged_in;
+} s_ra = {.field = -1};
+
+static void RaWipePassword(void) {
+  volatile char *p = s_ra.password;
+  for (size_t i = 0; i < sizeof s_ra.password; i++) p[i] = 0;
+}
+
+static void RaRefresh(void) {
+  s_ra.row_count = Dkc1AchievementsList(s_ra.rows, kRaMaxRows);
+}
+
+static void RaOpen(void) {
+  s_menu.page = kPageRa;
+  s_menu.cursor[kPageRa] = 0;
+  s_ra.field = -1;
+  s_ra.first = 0;
+  s_ra.message[0] = 0;
+  Dkc1RaStatus status;
+  Dkc1AchievementsGetStatus(&status);
+  s_ra.was_logged_in = status.login == kDkc1RaLoggedIn;
+  RaRefresh();
+}
+
+static void RaLogin(void) {
+  s_ra.field = -1;
+  if (!s_ra.user[0] || !s_ra.password[0]) {
+    snprintf(s_ra.message, sizeof s_ra.message,
+             "Type your user name and password first");
+    return;
+  }
+  s_ra.message[0] = 0;
+  Dkc1AchievementsLogin(s_ra.user, s_ra.password);
+  RaWipePassword();
+}
+
+static void RaInput(int action, int *cur) {
+  Dkc1RaStatus status;
+  Dkc1AchievementsGetStatus(&status);
+  if (s_ra.field >= 0) {
+    char *text = s_ra.field == 0 ? s_ra.user : s_ra.password;
+    if (action == kDkc1ModMenuErase) {
+      size_t n = strlen(text);
+      while (n > 0 && (text[n - 1] & 0xc0) == 0x80) n--;
+      if (n > 0) n--;
+      text[n] = 0;
+    } else if (action == kDkc1ModMenuAccept) {
+      if (s_ra.field == 0) { s_ra.field = 1; *cur = 1; }
+      else RaLogin();
+    } else if (action == kDkc1ModMenuBack) {
+      s_ra.field = -1;
+    } else if (action == kDkc1ModMenuUp || action == kDkc1ModMenuDown) {
+      s_ra.field = -1;
+      *cur = action == kDkc1ModMenuUp ? (*cur + 2) % 3 : (*cur + 1) % 3;
+    }
+    return;
+  }
+  if (action == kDkc1ModMenuBack) {
+    RaWipePassword();
+    s_menu.page = kPageMain;
+    return;
+  }
+  if (status.login != kDkc1RaLoggedIn) {
+    if (status.login == kDkc1RaLoggingIn) return;
+    if (action == kDkc1ModMenuUp) *cur = (*cur + 2) % 3;
+    if (action == kDkc1ModMenuDown) *cur = (*cur + 1) % 3;
+    if (action == kDkc1ModMenuAccept) {
+      if (*cur < 2) s_ra.field = *cur;
+      else RaLogin();
+    }
+    return;
+  }
+  RaRefresh();
+  const int count = 1 + s_ra.row_count;
+  if (action == kDkc1ModMenuUp) *cur = (*cur + count - 1) % count;
+  if (action == kDkc1ModMenuDown) *cur = (*cur + 1) % count;
+  if (action == kDkc1ModMenuLeft) *cur = *cur > 5 ? *cur - 5 : 0;
+  if (action == kDkc1ModMenuRight) *cur = *cur + 5 < count ? *cur + 5 : count - 1;
+  if (action == kDkc1ModMenuAccept && *cur == 0) {
+    Dkc1AchievementsLogout();
+    s_ra.row_count = 0;
+    *cur = 0;
+  }
+}
+#endif
+
+void Dkc1ModMenuOpenRetroAchievements(void) {
+#ifdef DKC1_HAVE_RCHEEVOS
+  if (!s_menu.open) Dkc1ModMenuOpen();
+  if (s_menu.open) RaOpen();
+#endif
+}
+
+bool Dkc1ModMenuWantsText(void) {
+#ifdef DKC1_HAVE_RCHEEVOS
+  return s_menu.open && s_menu.page == kPageRa && s_ra.field >= 0;
+#else
+  return false;
+#endif
+}
+
+void Dkc1ModMenuText(const char *utf8) {
+#ifdef DKC1_HAVE_RCHEEVOS
+  if (!Dkc1ModMenuWantsText() || !utf8) return;
+  char *text = s_ra.field == 0 ? s_ra.user : s_ra.password;
+  const size_t size = s_ra.field == 0 ? sizeof s_ra.user : sizeof s_ra.password;
+  const size_t n = strlen(text), add = strlen(utf8);
+  if (s_ra.field == 0 && strchr(utf8, ' ')) return; /* user names have none */
+  if (n + add < size) memcpy(text + n, utf8, add + 1);
+#else
+  (void)utf8;
+#endif
+}
 
 bool Dkc1ModMenuIsOpen(void) { return s_menu.open; }
 static bool s_menu_open_flag(void) { return s_menu.open; }
@@ -2507,9 +2658,13 @@ void Dkc1ModMenuOpen(void) {
   s_menu.open = true;
   s_menu.page = kPageMain;
 }
-void Dkc1ModMenuClose(void) { s_menu.open = false; }
-
-static int MainItemCount(void) { return s_config.open_folder ? 4 : 3; }
+void Dkc1ModMenuClose(void) {
+  s_menu.open = false;
+#ifdef DKC1_HAVE_RCHEEVOS
+  s_ra.field = -1;
+  RaWipePassword();
+#endif
+}
 
 static void InvokeOption(Mod *m, Option *o) {
   if (!m->L) return;
@@ -2554,7 +2709,16 @@ static void ToggleMod(Mod *m) {
 void Dkc1ModMenuInput(int action) {
   if (!s_menu.open) return;
   int *cur = &s_menu.cursor[s_menu.page];
-  int count = s_menu.page == kPageMain ? MainItemCount()
+#ifdef DKC1_HAVE_RCHEEVOS
+  if (s_menu.page == kPageRa) {
+    RaInput(action, cur);
+    return;
+  }
+#endif
+  if (action == kDkc1ModMenuErase) action = kDkc1ModMenuBack;
+  int main_ids[5];
+  const int main_count = MainItems(main_ids);
+  int count = s_menu.page == kPageMain ? main_count
             : s_menu.page == kPageMods ? s_mod_count
             : (s_menu.mod < s_mod_count ? s_mods[s_menu.mod].option_count : 0);
   if (action == kDkc1ModMenuBack) {
@@ -2566,10 +2730,14 @@ void Dkc1ModMenuInput(int action) {
   if (action == kDkc1ModMenuDown && count) *cur = (*cur + 1) % count;
   if (*cur >= count) *cur = count ? count - 1 : 0;
   if (s_menu.page == kPageMain && action == kDkc1ModMenuAccept) {
-    if (*cur == 0) s_menu.open = false;
-    else if (*cur == 1) { s_menu.page = kPageMods; }
-    else if (*cur == 2) Dkc1ModsReload();
-    else if (*cur == 3 && s_config.open_folder) s_config.open_folder(s_dirs[0]);
+    const int id = main_ids[*cur];
+    if (id == kMainContinue) s_menu.open = false;
+    else if (id == kMainMods) s_menu.page = kPageMods;
+#ifdef DKC1_HAVE_RCHEEVOS
+    else if (id == kMainRa) RaOpen();
+#endif
+    else if (id == kMainReload) Dkc1ModsReload();
+    else if (id == kMainFolder) s_config.open_folder(s_dirs[0]);
   } else if (s_menu.page == kPageMods && count) {
     Mod *m = &s_mods[*cur];
     if (action == kDkc1ModMenuAccept) ToggleMod(m);
@@ -2633,6 +2801,265 @@ static int DrawCheckbox(int x, int y, bool checked, uint32_t color) {
   return x + GlyphAdvance(']') + GlyphAdvance(' ');
 }
 
+/* Window-resolution icons (see Dkc1OverlaySprite). */
+enum { kMaxSprites = 32 };
+static Dkc1OverlaySprite s_sprites[kMaxSprites];
+static int s_sprite_count;
+static bool s_hires_sprites;
+
+void Dkc1ModsSetHiresSprites(bool enabled) { s_hires_sprites = enabled; }
+int Dkc1ModsOverlaySprites(const Dkc1OverlaySprite **sprites) {
+  *sprites = s_sprites;
+  return s_sprite_count;
+}
+
+#ifdef DKC1_HAVE_RCHEEVOS
+/* Badge pixels are straight-alpha 0xAARRGGBB; BlendPixel wants 255 - alpha
+ * in the top byte. Missing badges draw as a dim frame. With a presenter that
+ * takes sprites, the source-resolution badge is handed over instead. */
+static void DrawBadge(const char *key, int x, int y) {
+  const int size = DKC1_RA_BADGE_SIZE;
+  int fw = 0, fh = 0;
+  const uint32_t *full = s_hires_sprites && s_sprite_count < kMaxSprites
+      ? Dkc1AchievementsBadgeFull(key, &fw, &fh) : NULL;
+  if (full) {
+    Dkc1OverlaySprite *sp = &s_sprites[s_sprite_count++];
+    sp->px = full;
+    sp->w = fw;
+    sp->h = fh;
+    sp->x = x;
+    sp->y = y;
+    sp->size = size;
+    sp->clip_y0 = 0;
+    sp->clip_y1 = s_canvas.h;
+    return;
+  }
+  const uint32_t *px = Dkc1AchievementsBadge(key);
+  if (!px) {
+    FillRect(x, y, size, size, 0x80000000u);
+    FillRect(x, y, size, 1, 0x00606068u);
+    FillRect(x, y + size - 1, size, 1, 0x00606068u);
+    FillRect(x, y, 1, size, 0x00606068u);
+    FillRect(x + size - 1, y, 1, size, 0x00606068u);
+    return;
+  }
+  for (int iy = 0; iy < size; iy++)
+    for (int ix = 0; ix < size; ix++) {
+      const uint32_t p = px[iy * size + ix];
+      const uint32_t a = p >> 24;
+      if (a) BlendPixel(x + ix, y + iy, ((255u - a) << 24) | (p & 0xffffffu));
+    }
+}
+
+static void DrawTextField(int x, int y, int w, const char *label,
+                          const char *value, bool secret, bool selected,
+                          bool editing) {
+  DrawText(selected ? ">" : " ", x, y, kMenuHi, 1);
+  DrawText(label, x + 10, y, selected ? kMenuHi : kMenuText, 1);
+  const int fx = x + 70, fw = w - 70;
+  FillRect(fx, y - 2, fw, 13, editing ? 0x30000000u : 0x70000000u);
+  FillRect(fx, y + 10, fw, 1, editing ? kMenuHi : kMenuDim);
+  char shown[160];
+  if (secret) {
+    size_t n = 0;
+    for (const char *p = value; *p && n + 1 < sizeof shown; p++)
+      if ((*p & 0xc0) != 0x80) shown[n++] = '*';
+    shown[n] = 0;
+  } else {
+    CopyString(shown, sizeof shown, value);
+  }
+  if (editing && ((snes_frame_counter / 20) & 1)) {
+    const size_t n = strlen(shown);
+    if (n + 1 < sizeof shown) { shown[n] = '_'; shown[n + 1] = 0; }
+  }
+  const char *start = shown; /* keep the end of long text visible */
+  while (*start && FitText(start, fw - 6) < (int)strlen(start)) start++;
+  DrawText(start, fx + 3, y, kMenuText, 1);
+}
+
+static void DrawRaPage(void) {
+  const int w = s_canvas.w, h = s_canvas.h;
+  const int panel_w = w - 16 < 320 ? w - 16 : 320;
+  const int x0 = (w - panel_w) / 2, y0 = 8, panel_h = h - 16;
+  FillRect(x0, y0, panel_w, panel_h, kMenuBg);
+  FillRect(x0, y0, panel_w, 1, kMenuHi);
+  FillRect(x0, y0 + panel_h - 1, panel_w, 1, kMenuHi);
+  const int tx = x0 + 8, max_width = panel_w - 16;
+  int y = y0 + 5;
+  Dkc1RaStatus st;
+  Dkc1AchievementsGetStatus(&st);
+  DrawText("RetroAchievements", tx, y, kMenuHi, 1);
+
+  if (st.login == kDkc1RaDisabled) {
+    WrapText("RetroAchievements is off in this session "
+             "(DKC1_RETROACHIEVEMENTS=0).", tx, y + 20, max_width, 3, kMenuText);
+    WrapText("B: back", tx, y0 + panel_h - 14, max_width, 1, kMenuDim);
+    return;
+  }
+  /* Coming back from the login form: start at the top of the list. */
+  if ((st.login == kDkc1RaLoggedIn) != s_ra.was_logged_in) {
+    s_ra.was_logged_in = st.login == kDkc1RaLoggedIn;
+    s_menu.cursor[kPageRa] = 0;
+    s_ra.first = 0;
+  }
+  const int cur = s_menu.cursor[kPageRa];
+  if (st.login != kDkc1RaLoggedIn) {
+    y += 16;
+    WrapText("Log in with your retroachievements.org account to earn "
+             "achievements (softcore). Only a session token is saved.",
+             tx, y, max_width, 3, kMenuDim);
+    y += 36;
+    const bool busy = st.login == kDkc1RaLoggingIn;
+    DrawTextField(tx, y, max_width, "User", s_ra.user, false,
+                  !busy && cur == 0, s_ra.field == 0);
+    y += 18;
+    DrawTextField(tx, y, max_width, "Password", s_ra.password, true,
+                  !busy && cur == 1, s_ra.field == 1);
+    y += 20;
+    DrawText(!busy && cur == 2 ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawText(busy ? "Logging in..." : "Log in", tx + 10, y,
+             busy ? kMenuDim : cur == 2 ? kMenuHi : kMenuText, 1);
+    y += 18;
+    const char *msg = s_ra.message[0] ? s_ra.message : st.error;
+    if (msg[0]) WrapText(msg, tx, y, max_width, 3, kMenuErr);
+    WrapText(s_ra.field >= 0 ? "Type, then Enter: next   Esc: stop editing"
+                             : "A/Enter: edit or log in   B: back",
+             tx, y0 + panel_h - 14, max_width, 1, kMenuDim);
+    return;
+  }
+
+  char line[200];
+  snprintf(line, sizeof line, "%s  (%u points)", st.user, st.score);
+  const int uw = TextWidth(line, 1);
+  DrawText(line, x0 + panel_w - 8 - (uw < max_width - 110 ? uw : max_width - 110),
+           y, kMenuText, 1);
+  y += 13;
+  if (!st.game_loaded) {
+    WrapText(st.error[0] ? st.error : "Loading the game's achievements...",
+             tx, y, max_width, 2, st.error[0] ? kMenuErr : kMenuDim);
+    y += 24;
+  } else {
+    CopyString(line, sizeof line, st.game);
+    line[FitText(line, max_width)] = 0;
+    DrawText(line, tx, y, kMenuText, 1);
+    y += 12;
+    snprintf(line, sizeof line, "%u of %u unlocked   %u of %u points%s",
+             st.unlocked, st.total, st.points_unlocked, st.points_total,
+             st.waiting_for_mods ? "   (waiting: a mod is changing memory)" : "");
+    line[FitText(line, max_width)] = 0;
+    DrawText(line, tx, y, kMenuDim, 1);
+    y += 11;
+    FillRect(tx, y, max_width, 3, 0x60000000u);
+    if (st.total)
+      FillRect(tx, y, (int)((uint64_t)max_width * st.unlocked / st.total), 3, kMenuHi);
+    y += 7;
+  }
+  s_ra.row_count = Dkc1AchievementsList(s_ra.rows, kRaMaxRows);
+
+  /* Items: 0 = Log out, then one per row. Keep the cursor in view. */
+  const int list_top = y, list_bottom = y0 + panel_h - 18;
+  const int count = 1 + s_ra.row_count;
+  int sel = cur < count ? cur : count - 1;
+  #define RA_ITEM_H(i) ((i) == 0 ? 14 : s_ra.rows[(i) - 1].header ? 13 : 28)
+  if (sel < s_ra.first) s_ra.first = sel;
+  for (;;) {
+    int used = 0;
+    for (int i = s_ra.first; i <= sel; i++) used += RA_ITEM_H(i);
+    if (used <= list_bottom - list_top || s_ra.first >= sel) break;
+    s_ra.first++;
+  }
+  y = list_top;
+  for (int i = s_ra.first; i < count; i++) {
+    const int ih = RA_ITEM_H(i);
+    if (y + ih > list_bottom) break;
+    const bool selected = i == sel;
+    if (i == 0) {
+      DrawText(selected ? ">" : " ", tx, y, kMenuHi, 1);
+      DrawText("Log out", tx + 10, y, selected ? kMenuHi : kMenuText, 1);
+    } else {
+      const Dkc1RaRow *r = &s_ra.rows[i - 1];
+      if (r->header) {
+        FillRect(tx, y + 5, max_width, 1, kMenuDim);
+        const int lw = TextWidth(r->title, 1);
+        FillRect(tx + 8, y, lw + 6, 11, kMenuBg);
+        DrawText(r->title, tx + 11, y, selected ? kMenuHi : kMenuHi, 1);
+      } else {
+        if (selected) FillRect(tx - 3, y - 1, max_width + 6, ih - 2, 0xb0f0c030u);
+        DrawBadge(r->badge, tx + 1, y + 1);
+        const int lx = tx + DKC1_RA_BADGE_SIZE + 6;
+        const int text_w = max_width - DKC1_RA_BADGE_SIZE - 6;
+        char pts[32];
+        if (r->progress[0] && !r->unlocked)
+          snprintf(pts, sizeof pts, "%s  %u", r->progress, r->points);
+        else
+          snprintf(pts, sizeof pts, "%u", r->points);
+        const int pw = TextWidth(pts, 1);
+        DrawText(pts, tx + max_width - pw, y + 1, r->unlocked ? kMenuHi : kMenuDim, 1);
+        CopyString(line, sizeof line, r->title);
+        line[FitText(line, text_w - pw - 6)] = 0;
+        DrawText(line, lx, y + 1, r->unlocked ? kMenuText : 0x00c8c8c8u, 1);
+        CopyString(line, sizeof line, r->description);
+        line[FitText(line, text_w)] = 0;
+        DrawText(line, lx, y + 13, kMenuDim, 1);
+      }
+    }
+    y += ih;
+  }
+  #undef RA_ITEM_H
+  WrapText("Up/Down: scroll   </>: page   A: select   B: back", tx,
+           y0 + panel_h - 14, max_width, 1, kMenuDim);
+}
+
+/* Unlock popup: slides up from the bottom edge (notices use the top) and
+ * stays about five seconds. */
+enum { kPopupFrames = 300, kPopupSlide = 12 };
+static struct {
+  Dkc1RaPopup p;
+  int frames;
+} s_popup;
+
+static bool PopupNeeded(void) {
+  return s_popup.frames > 0 || Dkc1AchievementsHasPopup();
+}
+
+static void DrawPopup(bool advance) {
+  if (s_popup.frames <= 0) {
+    if (!advance || !Dkc1AchievementsTakePopup(&s_popup.p)) return;
+    s_popup.frames = kPopupFrames;
+  }
+  const int pw = s_canvas.w - 16 < 240 ? s_canvas.w - 16 : 240, ph = 38;
+  const int elapsed = kPopupFrames - s_popup.frames;
+  const int rest = s_canvas.h - ph - 8;
+  int y = rest;
+  if (elapsed < kPopupSlide) y = s_canvas.h - (s_canvas.h - rest) * elapsed / kPopupSlide;
+  else if (s_popup.frames < kPopupSlide)
+    y = s_canvas.h - (s_canvas.h - rest) * s_popup.frames / kPopupSlide;
+  const int x = (s_canvas.w - pw) / 2;
+  FillRect(x, y, pw, ph, 0x184a3220u);
+  FillRect(x, y, pw, 1, kMenuHi);
+  FillRect(x, y + ph - 1, pw, 1, kMenuHi);
+  FillRect(x, y, 1, ph, kMenuHi);
+  FillRect(x + pw - 1, y, 1, ph, kMenuHi);
+  DrawBadge(s_popup.p.badge, x + 7, y + (ph - DKC1_RA_BADGE_SIZE) / 2);
+  const int tx = x + DKC1_RA_BADGE_SIZE + 14, tw = pw - DKC1_RA_BADGE_SIZE - 20;
+  char line[200];
+  char pts[24];
+  snprintf(pts, sizeof pts, "%u pts", s_popup.p.points);
+  const int pw_text = TextWidth(pts, 1);
+  DrawText(pts, x + pw - 6 - pw_text, y + 3, kMenuText, 1);
+  CopyString(line, sizeof line, "Achievement unlocked");
+  line[FitText(line, tw - pw_text - 6)] = 0;
+  DrawText(line, tx, y + 3, kMenuHi, 1);
+  CopyString(line, sizeof line, s_popup.p.title);
+  line[FitText(line, tw)] = 0;
+  DrawText(line, tx, y + 14, kMenuText, 1);
+  CopyString(line, sizeof line, s_popup.p.description);
+  line[FitText(line, tw)] = 0;
+  DrawText(line, tx, y + 25, kMenuDim, 1);
+  if (advance) s_popup.frames--;
+}
+#endif
+
 static void DrawMenu(void) {
   const int w = s_canvas.w, h = s_canvas.h;
   const int panel_w = w < 248 ? w - 8 : 240;
@@ -2651,12 +3078,14 @@ static void DrawMenu(void) {
     char mods_label[64];
     snprintf(mods_label, sizeof mods_label, "Mods (%d of %d enabled)",
              Dkc1ModsEnabledCount(), s_mod_count);
-    const char *items[4] = {"Continue", mods_label, "Reload mods",
-                            "Open mods folder"};
-    for (int i = 0; i < MainItemCount(); i++) {
+    const char *names[5] = {"Continue", mods_label, "RetroAchievements",
+                            "Reload mods", "Open mods folder"};
+    int ids[5];
+    const int n = MainItems(ids);
+    for (int i = 0; i < n; i++) {
       const bool sel = s_menu.cursor[kPageMain] == i;
       DrawText(sel ? ">" : " ", tx, y, kMenuHi, 1);
-      DrawText(items[i], tx + 10, y, sel ? kMenuHi : kMenuText, 1);
+      DrawText(names[ids[i]], tx + 10, y, sel ? kMenuHi : kMenuText, 1);
       y += 14;
     }
     WrapText("Esc/B: back   Enter/A: select", tx, y0 + panel_h - 26,
@@ -2664,6 +3093,12 @@ static void DrawMenu(void) {
     WrapText(s_dirs[0], tx, y0 + panel_h - 14, max_width, 1, kMenuDim);
     return;
   }
+#ifdef DKC1_HAVE_RCHEEVOS
+  if (s_menu.page == kPageRa) {
+    DrawRaPage();
+    return;
+  }
+#endif
   if (s_menu.page == kPageMods) {
     DrawText("MODS", tx, y, kMenuHi, 2);
     y += 26;
@@ -2741,6 +3176,9 @@ static void DrawGhosts(void);
 
 static bool OverlayNeeded(void) {
   if (s_menu.open || ConsoleVisible() || GhostsVisible()) return true;
+#ifdef DKC1_HAVE_RCHEEVOS
+  if (PopupNeeded()) return true;
+#endif
   for (int i = 0; i < kMaxNotes; i++)
     if (s_notes[i].frames > 0) return true;
   for (int i = 0; i < s_mod_count; i++)
@@ -2774,7 +3212,11 @@ static void DrawEverything(bool advance_notes) {
       if (!CallMod(m, 0, 0, kCallBudget)) break;
     }
   }
-  DrawNotes();
+  if (!s_menu.open) DrawNotes(); /* they show through the menu panel */
+#ifdef DKC1_HAVE_RCHEEVOS
+  /* Held while the menu is open; it would show through the panel. */
+  if (!s_menu.open) DrawPopup(advance_notes);
+#endif
   if (advance_notes)
     for (int i = 0; i < kMaxNotes; i++)
       if (s_notes[i].frames > 0) s_notes[i].frames--;
@@ -2795,6 +3237,7 @@ static bool BindCanvas(void) {
 
 void Dkc1ModsDrawOverlay(void) {
   s_clean_valid = false;
+  s_sprite_count = 0;
   if (!s_initialized || !OverlayNeeded() || !BindCanvas()) return;
   for (int y = 0; y < s_canvas.h; y++)
     memcpy(s_clean + (size_t)y * s_canvas.w * 4,
@@ -2816,6 +3259,7 @@ void Dkc1ModsRedrawOverlay(void) {
   for (int y = 0; y < s_canvas.h; y++)
     memcpy(s_canvas.px + (size_t)y * s_canvas.pitch,
            s_clean + (size_t)y * s_canvas.w * 4, (size_t)s_canvas.w * 4);
+  s_sprite_count = 0;
   DrawEverything(true);
 }
 
@@ -3363,7 +3807,16 @@ static struct {
   int log_head, log_count;
   char history[kConsoleHistory][128];
   int history_count, history_pos;
+  /* "/ra login NAME" asks for the password on the input line: it is drawn
+   * as asterisks, kept out of history and the log, and wiped after use. */
+  bool secret;
+  char secret_user[64];
 } s_console;
+
+static void ConsoleWipeInput(void) {
+  volatile char *p = s_console.input;
+  for (size_t i = 0; i < sizeof s_console.input; i++) p[i] = 0;
+}
 
 static bool ConsoleVisible(void) { return s_console.open; }
 
@@ -3492,6 +3945,9 @@ static void ConsoleLog(const char *fmt, ...) {
   va_end(ap);
   for (char *t = line; *t; t++)
     if (*t == '\t') *t = ' ';
+  /* Test hook: with DKC1_MODS_CONSOLE set, the log is echoed to stderr. */
+  const char *echo = getenv("DKC1_MODS_CONSOLE");
+  if (echo && *echo) fprintf(stderr, "[console] %s\n", line);
   /* One entry per text line. */
   for (char *p = line; p && *p;) {
     char *nl = strchr(p, '\n');
@@ -3531,8 +3987,28 @@ static void ConsoleRun(const char *line) {
   const char *args = line + strcspn(line, " ");
   while (*args == ' ') args++;
   ConsoleLog("> /%s%s%s", name, *args ? " " : "", args);
+  if (strcmp(name, "ra") == 0) {
+#ifdef DKC1_HAVE_RCHEEVOS
+    if (strncmp(args, "login", 5) == 0 && (args[5] == ' ' || !args[5])) {
+      const char *user = args + 5;
+      while (*user == ' ') user++;
+      if (!*user || strchr(user, ' ')) {
+        ConsoleLog("Usage: /ra login NAME");
+        return;
+      }
+      CopyString(s_console.secret_user, sizeof s_console.secret_user, user);
+      s_console.secret = true;
+      ConsoleLog("Password for %s (Enter to send, Esc to cancel):", user);
+      return;
+    }
+    Dkc1AchievementsCommand(args);
+#else
+    ConsoleLog("This build has no RetroAchievements support");
+#endif
+    return;
+  }
   if (strcmp(name, "help") == 0) {
-    ConsoleLog("/help /mods /reload /clear /lua <code>");
+    ConsoleLog("/help /mods /reload /clear /lua <code> /ra");
     for (int i = 0; i < s_mod_count; i++)
       for (int c = 0; s_mods[i].L && c < s_mods[i].command_count; c++)
         ConsoleLog("/%s  %s", s_mods[i].commands[c].name,
@@ -3572,7 +4048,17 @@ void Dkc1ModConsoleOpen(void) {
   s_console.input[0] = 0;
   s_console.history_pos = s_console.history_count;
 }
-void Dkc1ModConsoleClose(void) { s_console.open = false; }
+void Dkc1ModConsoleClose(void) {
+  s_console.open = false;
+  if (s_console.secret) {
+    s_console.secret = false;
+    ConsoleWipeInput();
+  }
+}
+
+void Dkc1ModConsolePrint(const char *text) {
+  if (s_initialized && text) ConsoleLog("%s", text);
+}
 
 void Dkc1ModConsoleText(const char *utf8) {
   if (!s_console.open || !utf8) return;
@@ -3583,6 +4069,22 @@ void Dkc1ModConsoleText(const char *utf8) {
 void Dkc1ModConsoleKey(int key) {
   if (!s_console.open) return;
   char *in = s_console.input;
+  if (s_console.secret && key == kDkc1ConsoleEnter) {
+    s_console.secret = false;
+#ifdef DKC1_HAVE_RCHEEVOS
+    Dkc1AchievementsLogin(s_console.secret_user, in);
+#endif
+    ConsoleWipeInput();
+    return;
+  }
+  if (s_console.secret && key == kDkc1ConsoleEscape) {
+    s_console.secret = false;
+    ConsoleWipeInput();
+    ConsoleLog("Login cancelled");
+    return;
+  }
+  if (s_console.secret && (key == kDkc1ConsoleUp || key == kDkc1ConsoleDown))
+    return;
   if (key == kDkc1ConsoleBackspace) {
     size_t n = strlen(in);
     while (n > 0 && (in[n - 1] & 0xc0) == 0x80) n--; /* UTF-8 continuation */
@@ -3631,7 +4133,16 @@ static void DrawConsole(void) {
   }
   char prompt[160];
   const bool blink = (snes_frame_counter / 20) & 1;
-  snprintf(prompt, sizeof prompt, "/%s%s", s_console.input, blink ? "_" : "");
+  if (s_console.secret) {
+    char stars[sizeof s_console.input];
+    size_t n = 0;
+    for (const char *p = s_console.input; *p && n + 1 < sizeof stars; p++)
+      if ((*p & 0xc0) != 0x80) stars[n++] = '*';
+    stars[n] = 0;
+    snprintf(prompt, sizeof prompt, "Password: %s%s", stars, blink ? "_" : "");
+  } else {
+    snprintf(prompt, sizeof prompt, "/%s%s", s_console.input, blink ? "_" : "");
+  }
   const char *shown_prompt = prompt;
   while (FitText(shown_prompt, max_width) < (int)strlen(shown_prompt)) {
     shown_prompt++;

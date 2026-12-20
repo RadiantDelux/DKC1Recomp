@@ -141,10 +141,11 @@ void Dkc1MacLoadGraphics(Dkc1GraphicsSettings *s) {
   int *values[] = {&s->reconstruct_mode, &s->strength, &s->softness, &s->shading};
   for (int i = 0; i < 4; i++) if ((v = getenv(keys[i]))) *values[i] = atoi(v);
   Dkc1GraphicsClamp(s);
-  const char *flags[] = {"DKC1_WS_PIXEL_BOUNDARIES", "DKC1_WS_LIVE_SCROLL",
-                         "DKC1_WS_SCROLL_REBASE", "DKC1_WS_WALL_ADJACENCY",
-                         "DKC1_WS_WALL_SEAMS"};
-  for (int i = 0; i < 5; i++) setenv(flags[i], s->aquatic_fixes ? "1" : "0", 0);
+  /* The pixel-boundary, live-scroll and scroll-rebase fixes are on by
+   * default in the shared adapter; this setting only opts into the
+   * experimental wall extrapolation. */
+  const char *flags[] = {"DKC1_WS_WALL_ADJACENCY", "DKC1_WS_WALL_SEAMS"};
+  for (int i = 0; i < 2; i++) setenv(flags[i], s->aquatic_fixes ? "1" : "0", 0);
 }
 
 static void Defaults(Dkc1Controls *c) {

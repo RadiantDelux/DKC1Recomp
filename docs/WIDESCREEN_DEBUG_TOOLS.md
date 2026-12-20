@@ -1024,10 +1024,13 @@ pulses and the attempted lower-alcove connection do not establish more coverage.
 
 ## v0.0.9 Mac release opt-in
 
-Escape → Settings → **Aquatic widescreen fixes** persists
-`GraphicsV1.aquatic_fixes` (default 0). On the next launch it supplies all five
-`DKC1_WS_*` presentation flags documented above, without replacing explicit
-individual environment overrides. It does not apply while the pause panel is
+Escape → Settings → **Wall extrapolation** (formerly "Aquatic widescreen
+fixes") persists `GraphicsV1.aquatic_fixes` (default 0). Since 2026-12-20 it
+supplies only `DKC1_WS_WALL_ADJACENCY` and `DKC1_WS_WALL_SEAMS` on the next
+launch. `DKC1_WS_PIXEL_BOUNDARIES`, `DKC1_WS_LIVE_SCROLL` and
+`DKC1_WS_SCROLL_REBASE` are on unless set to exactly `0`; see
+`docs/WIDESCREEN_AQUATIC_DEFAULTS.md`. Explicit individual environment
+overrides still win. It does not apply while the pause panel is
 open. Public bundles have no `LSEnvironment`; clean-user defaults remain off.
 `DKC1_BUILD_DIR` optionally selects an isolated `build_macos.sh` output tree
 so packaging does not remove a running playtest bundle.

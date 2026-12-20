@@ -420,6 +420,16 @@ floor remains unpassed because 36 required clean anchors are unavailable.
 
 [Croctopus cache-boundary investigation](WIDESCREEN_WATER_FLASH.md) identifies and removes the reproduced black-margin flashes behind `DKC1_WS_SCROLL_REBASE=1`. The 40-entrance promotion floor remains incomplete; standard release defaults retain the previous policy.
 
+## Default aquatic presentation fixes (2026-12-20)
+
+`DKC1_WS_PIXEL_BOUNDARIES`, `DKC1_WS_LIVE_SCROLL` and `DKC1_WS_SCROLL_REBASE`
+are now on unless set to exactly `0`. A 40-level sweep with saved-state native
+oracles showed that the old default corrupted the 256-pixel centre in five
+levels and the new one in none, with every guest WRAM hash unchanged. Wall
+adjacency and wall seams stay opt-in behind the desktop "Wall extrapolation"
+setting. Evidence, method and residual risks:
+[WIDESCREEN_AQUATIC_DEFAULTS.md](WIDESCREEN_AQUATIC_DEFAULTS.md).
+
 ## Coral Capers authored wall seam candidate
 
 The separate default-off `DKC1_WS_WALL_SEAMS=1` capability repairs a verified populated-art junction in the supplied Coral Capers save. It uses a complete matching wall pattern from the same source and changes only the offscreen west column. It is not an expansion of generic empty-cell continuation. See [source evidence, validation, and fresh-entry limits](WIDESCREEN_WALL_SEAM.md).

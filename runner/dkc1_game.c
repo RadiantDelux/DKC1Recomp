@@ -931,6 +931,15 @@ static bool Dkc1WidescreenFeatureEnabled(const char *name) {
   return value && value[0] == '1' && value[1] == '\0';
 }
 
+/* Promoted presentation fixes: on unless the variable is exactly "0".
+ * PIXEL_BOUNDARIES, LIVE_SCROLL and SCROLL_REBASE keep the native 256-pixel
+ * centre pixel-exact in the aquatic layouts (see docs/WIDESCREEN.md,
+ * "Default aquatic presentation fixes"); "0" is the rollback. */
+static bool Dkc1WidescreenFeatureDefaultOn(const char *name) {
+  const char *value = getenv(name);
+  return !(value && value[0] == '0' && value[1] == '\0');
+}
+
 static bool s_ws_shadow_active;
 static bool s_ws_origin_valid[2];
 static uint32_t s_ws_world_x[2];
@@ -1895,7 +1904,7 @@ static bool Dkc1PrepareWidescreenShadow(uint8_t layer_mask,
    * scenes. The ordinary fail-closed path still owns those cases. */
   bool rebase = false;
   const bool allow_rebase = calibrated &&
-      Dkc1WidescreenFeatureEnabled("DKC1_WS_SCROLL_REBASE");
+      Dkc1WidescreenFeatureDefaultOn("DKC1_WS_SCROLL_REBASE");
   if (allow_rebase) {
     for (int layer = 0; layer < 2; layer++) {
       if (!candidate_valid[layer] || !s_ws_shadow_origin_valid[layer]) continue;
@@ -2628,12 +2637,12 @@ void Dkc1DrawPpuFrame(void) {
 
   /* Widescreen is host-only presentation policy, reapplied every frame. */
   trace.presentation_features =
-      (Dkc1WidescreenFeatureEnabled("DKC1_WS_PIXEL_BOUNDARIES")
+      (Dkc1WidescreenFeatureDefaultOn("DKC1_WS_PIXEL_BOUNDARIES")
            ? kWsShadowPixelBoundaries : 0u) |
-      (Dkc1WidescreenFeatureEnabled("DKC1_WS_LIVE_SCROLL")
+      (Dkc1WidescreenFeatureDefaultOn("DKC1_WS_LIVE_SCROLL")
            ? kWsShadowLiveScroll : 0u) |
       (Dkc1WidescreenFeatureEnabled("DKC1_WS_WALL_ADJACENCY") ? 4u : 0u) |
-      (Dkc1WidescreenFeatureEnabled("DKC1_WS_SCROLL_REBASE") ? 8u : 0u) |
+      (Dkc1WidescreenFeatureDefaultOn("DKC1_WS_SCROLL_REBASE") ? 8u : 0u) |
       (Dkc1WidescreenFeatureEnabled("DKC1_WS_WALL_SEAMS") ? 16u : 0u);
   WsShadowSetPresentationPolicy(trace.presentation_features);
   uint8_t wide_layer_mask =

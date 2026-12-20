@@ -208,12 +208,20 @@ renderer wait independently. `DKC1_DISABLE_DISPLAY_LINK=1` and
 `SNESRECOMP_INPUT_PLAY=path` supplies the same deterministic
 per-frame input playback supported by the Windows debugger for visible Mac QA.
 
-**Escape → Settings → Aquatic widescreen fixes** enables the water-level
-presentation improvements tested in this build. This experimental option is
-off by default and takes effect after restarting the app. It includes native
-edge protection, live water scroll alignment, cache-boundary and bottom-row
-repairs, and verified Coral Capers wall continuations. Whole-game entrance
-coverage is still incomplete; see [the validation record](docs/WIDESCREEN_WALL_SEAM.md).
+Widescreen water levels use native edge protection, live water scroll
+alignment and cache-boundary repairs by default. A 40-level sweep kept every
+native pixel exact with them; see
+[the validation record](docs/WIDESCREEN_AQUATIC_DEFAULTS.md). **Escape →
+Settings → Wall extrapolation** adds the experimental wall-adjacency and
+verified Coral Capers wall continuations. It is off by default and takes effect
+after restarting the app; see [the wall-seam record](docs/WIDESCREEN_WALL_SEAM.md).
+
+**RetroAchievements:** the Linux and Windows builds earn RetroAchievements in
+softcore mode. Open the in-game menu (Esc on Linux; Shift+Esc or
+Mods > RetroAchievements... on Windows; R3 on a controller) and choose
+**RetroAchievements** to log in and browse your achievements. Unlocks show
+as a popup with the badge, and only the session token is saved. See
+[docs/RETROACHIEVEMENTS.md](docs/RETROACHIEVEMENTS.md).
 
 The optional **Mods > Baby Kong** switch replaces active Donkey with Kiddy
 Kong's DKC3 gameplay frames and a heavier, Kiddy-inspired movement profile.

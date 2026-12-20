@@ -54,6 +54,7 @@ enum Dkc1MacMenuCommand {
   kDkc1MacMenuTestHaptics,
   kDkc1MacMenuDisplayLottes,
   kDkc1MacMenuDisplayHyllian,
+  kDkc1MacMenuRetroAchievements,
   kDkc1MacMenuCommandCount
 };
 

@@ -20,7 +20,18 @@ enum {
   kDkc1ModMenuRight,
   kDkc1ModMenuAccept,
   kDkc1ModMenuBack,
+  kDkc1ModMenuErase, /* Backspace while a menu text field is being edited */
 };
+
+/* An image the presenter draws over the frame at window resolution, given
+ * in frame pixels. Pixels are straight-alpha 0xAARRGGBB, stable until the
+ * next overlay draw. */
+typedef struct {
+  const uint32_t *px;
+  int w, h;          /* source size */
+  int x, y, size;    /* square destination in frame pixels */
+  int clip_y0, clip_y1; /* visible rows in frame pixels */
+} Dkc1OverlaySprite;
 
 /* Editing keys for the mod command console (text arrives separately). */
 enum {
@@ -74,6 +85,15 @@ bool Dkc1ModMenuIsOpen(void);
 void Dkc1ModMenuOpen(void);
 void Dkc1ModMenuClose(void);
 void Dkc1ModMenuInput(int action);
+/* True while a menu text field (RetroAchievements login) takes typing. */
+bool Dkc1ModMenuWantsText(void);
+/* With true, overlay icons that have a source-resolution image are left out
+ * of the frame and listed for the presenter instead. */
+void Dkc1ModsSetHiresSprites(bool enabled);
+int Dkc1ModsOverlaySprites(const Dkc1OverlaySprite **sprites);
+/* Opens the overlay menu straight on the RetroAchievements page. */
+void Dkc1ModMenuOpenRetroAchievements(void);
+void Dkc1ModMenuText(const char *utf8);
 int Dkc1ModsEnabledCount(void);
 /* Adds mod sounds and music into interleaved stereo game audio. */
 void Dkc1ModsMixAudio(int16_t *samples, int frames, int channels, int rate);
@@ -84,6 +104,10 @@ void Dkc1ModConsoleOpen(void);
 void Dkc1ModConsoleClose(void);
 void Dkc1ModConsoleText(const char *utf8);
 void Dkc1ModConsoleKey(int key);
+/* Adds a line to the console log (RetroAchievements messages). */
+void Dkc1ModConsolePrint(const char *text);
+/* Count of mod writes to game memory; it only grows. */
+uint32_t Dkc1ModsGameWriteCount(void);
 #else
 static inline void Dkc1ModsInit(const Dkc1ModsConfig *c) { (void)c; }
 static inline void Dkc1ModsShutdown(void) {}
@@ -100,6 +124,14 @@ static inline bool Dkc1ModMenuIsOpen(void) { return false; }
 static inline void Dkc1ModMenuOpen(void) {}
 static inline void Dkc1ModMenuClose(void) {}
 static inline void Dkc1ModMenuInput(int a) { (void)a; }
+static inline bool Dkc1ModMenuWantsText(void) { return false; }
+static inline void Dkc1ModsSetHiresSprites(bool e) { (void)e; }
+static inline int Dkc1ModsOverlaySprites(const Dkc1OverlaySprite **s) {
+  *s = NULL;
+  return 0;
+}
+static inline void Dkc1ModMenuOpenRetroAchievements(void) {}
+static inline void Dkc1ModMenuText(const char *t) { (void)t; }
 static inline int Dkc1ModsEnabledCount(void) { return 0; }
 static inline void Dkc1ModsMixAudio(int16_t *s, int f, int c, int r) {
   (void)s; (void)f; (void)c; (void)r;
@@ -108,6 +140,8 @@ static inline void Dkc1ModsSetKeyboard(const uint8_t *s, int c) { (void)s; (void
 static inline bool Dkc1ModConsoleIsOpen(void) { return false; }
 static inline void Dkc1ModConsoleOpen(void) {}
 static inline void Dkc1ModConsoleClose(void) {}
+static inline void Dkc1ModConsolePrint(const char *t) { (void)t; }
+static inline uint32_t Dkc1ModsGameWriteCount(void) { return 0; }
 static inline void Dkc1ModConsoleText(const char *t) { (void)t; }
 static inline void Dkc1ModConsoleKey(int k) { (void)k; }
 #endif

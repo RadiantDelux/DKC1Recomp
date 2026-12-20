@@ -42,7 +42,8 @@ Linux has been tested.
   command console, like sm64coopdx's chat. Type `/help` to list commands;
   `↑`/`↓` browse the history and `Esc` closes it. While it is open, the
   keyboard does not move the Kong. Built-in commands: `/help`, `/mods`,
-  `/reload`, `/clear` and `/lua`.
+  `/reload`, `/clear`, `/lua` and `/ra` (RetroAchievements; see
+  [RETROACHIEVEMENTS.md](RETROACHIEVEMENTS.md)).
   - `/lua 1 + 2` or `/lua dkc.level_name()` runs Lua with the full mod API
     and shows the result.
   - `/lua @level-timer frames` runs the code inside that mod, to look at

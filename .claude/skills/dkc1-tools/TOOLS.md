@@ -453,12 +453,37 @@ bookkeeping `$192B` len $100 · collision flags `$12A5` · invuln `$11A1`.
 - `reference/legacy-widescreen/` — the retired SuperZSNES-era emulator
   hack (worklogs/tools; prior art only, never current workflow)
 
+## RetroAchievements (desktop hosts, 2026-12-20)
+
+The Linux and Windows SDL hosts link `third_party/rcheevos` (headless does not).
+The client only reads WRAM/SRAM; RA on vs off gives byte-identical final save
+states after 1500 frames. Switches, all default-off:
+
+- `DKC1_RETROACHIEVEMENTS=0` disables the client entirely.
+- `DKC1_RA_HOST=http://127.0.0.1:PORT` points it at a local mock server.
+- `DKC1_MODS_CONSOLE="cmd;cmd"` plus `DKC1_MODS_CONSOLE_FRAME=N` now also work
+  in the desktop host. They run console commands at host frame N and echo the
+  console log to stderr as `[console]` lines.
+- `DKC1_RA_DEBUG=1` saves the RetroAchievements definitions and a
+  per-frame trigger state log under `<user dir>/ra-debug/`. Default off.
+- `DKC1_MODS_MENU` plus `DKC1_MODS_MENU_FRAME` replay overlay-menu keys in the
+  desktop host: `u d l r a b`, `x` to erase, `[text]` to type.
+- `DKC1_CAPTURE_TICKS=n,m` with `DKC1_CAPTURE_PREFIX` writes the presented
+  image as PPM at host loop iterations, which keep counting while the menu
+  holds the game. With the OpenGL presenter it also writes `PREFIXwin_N.ppm`,
+  the window image (window-resolution overlay icons included).
+  `DKC1_TEST_MAX_TICKS` quits after that many iterations.
+
+Use `SDL_VIDEODRIVER=offscreen` and a scratch `DKC1_USER_DIR` for these runs.
+See `docs/RETROACHIEVEMENTS.md` for the mock-server test.
+
 ## Aquatic presentation A/B switches (2026-09-06)
 
-`DKC1_WS_PIXEL_BOUNDARIES=1`, `DKC1_WS_LIVE_SCROLL=1`, and
-`DKC1_WS_WALL_ADJACENCY=1` independently opt into the DKC2/DKC3 presentation
-backports. All require the exact value `1` and default off pending the full
-40-entrance gate. The first protects native pixels in straddling 4bpp chunks
+`DKC1_WS_PIXEL_BOUNDARIES`, `DKC1_WS_LIVE_SCROLL`, and
+`DKC1_WS_WALL_ADJACENCY` independently control the DKC2/DKC3 presentation
+backports. Since 2026-12-20 the first two (and `DKC1_WS_SCROLL_REBASE`) are on
+unless set to exactly `0`; wall adjacency still needs exactly `1`. See
+`docs/WIDESCREEN_AQUATIC_DEFAULTS.md`. The first protects native pixels in straddling 4bpp chunks
 and repeat bands; the second uses live scanline scroll for shadow X; the third
 uses structurally constrained map adjacency for vertical wall continuation.
 Trace additions: root `presentation_features` is a 1/2/4 bitmask;

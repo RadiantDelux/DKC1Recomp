@@ -25,7 +25,8 @@
  X(PFNGLBINDVERTEXARRAYPROC,BindVertexArray) X(PFNGLDELETEVERTEXARRAYSPROC,DeleteVertexArrays) \
  X(PFNGLGENFRAMEBUFFERSPROC,GenFramebuffers) X(PFNGLBINDFRAMEBUFFERPROC,BindFramebuffer) \
  X(PFNGLFRAMEBUFFERTEXTURE2DPROC,FramebufferTexture2D) \
- X(PFNGLCHECKFRAMEBUFFERSTATUSPROC,CheckFramebufferStatus) X(PFNGLDELETEFRAMEBUFFERSPROC,DeleteFramebuffers)
+ X(PFNGLCHECKFRAMEBUFFERSTATUSPROC,CheckFramebufferStatus) X(PFNGLDELETEFRAMEBUFFERSPROC,DeleteFramebuffers) \
+ X(PFNGLGENERATEMIPMAPPROC,GenerateMipmap)
 #define DECLARE(type,name) static type p##name;
 GL_API(DECLARE)
 #undef DECLARE
@@ -39,6 +40,14 @@ static Target s_input,s_lines,s_beam,s_glow[2],s_halo[2];
  * s_present_w x s_present_h for the graphics test's captures. */
 static GLuint s_present_fbo;
 static int s_present_w,s_present_h;
+/* Overlay sprites: premultiplied, mipmapped, linearly filtered. */
+enum { kMaxGlSprites = 32 };
+static Dkc1GlSprite s_sprites[kMaxGlSprites];
+static int s_sprite_count;
+static GLuint s_sprite_program,s_sprite_texture;
+static const char *sprite_source=
+  "#version 330 core\nin vec2 v_uv;out vec4 color;uniform sampler2D source;"
+  "void main(){color=texture(source,v_uv);}";
 static const char *vertex_source=
   "#version 330 core\nout vec2 v_uv;\n"
   "uniform int final_pass;\n"
@@ -113,10 +122,74 @@ static bool GraphicsInit(SDL_Window *window) {
     const int units[]={0,0,0,1,2};
     for(int j=0;j<5;j++) pUniform1iv(pGetUniformLocation(program,names[j]),1,&units[j]);
   }
+  { /* Optional: without it overlay icons stay in the frame image. */
+    GLuint fragment=Shader(GL_FRAGMENT_SHADER,sprite_source);
+    if(fragment){
+      GLuint program=pCreateProgram(); pAttachShader(program,vertex); pAttachShader(program,fragment);
+      pLinkProgram(program); pDeleteShader(fragment); GLint ok=0; pGetProgramiv(program,GL_LINK_STATUS,&ok);
+      if(ok){ s_sprite_program=program; pUseProgram(program); const int unit=0;
+        pUniform1iv(pGetUniformLocation(program,"source"),1,&unit); }
+      else pDeleteProgram(program);
+    }
+  }
   pDeleteShader(vertex); pGenVertexArrays(1,&s_vao);pGenFramebuffers(1,&s_fbo);
   SDL_GL_SetSwapInterval(0); /* QPC is the single 60 Hz producer authority. */
   fprintf(stderr,"[gl-graphics] OpenGL %s; all %d shader passes ready\n",glGetString(GL_VERSION),(int)PassCount);
   return true;
+}
+static char s_capture_path[1024];
+void Dkc1WindowsGraphicsCaptureNext(const char *path){
+  snprintf(s_capture_path,sizeof s_capture_path,"%s",path?path:"");
+}
+static void CaptureWindow(int ow,int oh){
+  if(!s_capture_path[0])return;
+  uint8_t *out=malloc((size_t)ow*oh*3);FILE *o=out?fopen(s_capture_path,"wb"):NULL;
+  if(o){
+    pBindFramebuffer(GL_FRAMEBUFFER,s_present_fbo);glPixelStorei(GL_PACK_ALIGNMENT,1);
+    glReadPixels(0,0,ow,oh,GL_RGB,GL_UNSIGNED_BYTE,out);
+    fprintf(o,"P6\n%d %d\n255\n",ow,oh);
+    for(int y=oh-1;y>=0;y--)fwrite(out+(size_t)y*ow*3,3,(size_t)ow,o);
+    fclose(o);fprintf(stderr,"[capture] %s\n",s_capture_path);
+  }
+  free(out);s_capture_path[0]=0;
+}
+void Dkc1WindowsGraphicsSetSprites(const Dkc1GlSprite *sprites,int count){
+  s_sprite_count=count<0?0:count>kMaxGlSprites?kMaxGlSprites:count;
+  if(s_sprite_count)memcpy(s_sprites,sprites,sizeof *sprites*(size_t)s_sprite_count);
+}
+/* Frame-pixel rectangles mapped onto the viewport the final pass used. */
+static void DrawSprites(int vx,int vy,int vw,int vh,int fw,int fh){
+  if(!s_sprite_program||!s_sprite_count||fw<1||fh<1)return;
+  static uint32_t pre[64*64];
+  if(!s_sprite_texture){glGenTextures(1,&s_sprite_texture);}
+  pBindFramebuffer(GL_FRAMEBUFFER,s_present_fbo);
+  pUseProgram(s_sprite_program);
+  int final=1;pUniform1iv(pGetUniformLocation(s_sprite_program,"final_pass"),1,&final);
+  pActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,s_sprite_texture);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+  glEnable(GL_BLEND);glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);glEnable(GL_SCISSOR_TEST);
+  const double sx=(double)vw/fw,sy=(double)vh/fh;
+  for(int i=0;i<s_sprite_count;i++){
+    const Dkc1GlSprite *sp=&s_sprites[i];
+    if(!sp->px||sp->w<1||sp->h<1||sp->w*sp->h>64*64)continue;
+    for(int p=0;p<sp->w*sp->h;p++){ /* premultiply: no dark fringes when filtered */
+      const uint32_t c=sp->px[p],a=c>>24;
+      pre[p]=(a<<24)|((((c>>16)&255)*a/255)<<16)|((((c>>8)&255)*a/255)<<8)|((c&255)*a/255);
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT,4);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,sp->w,sp->h,0,GL_BGRA,GL_UNSIGNED_BYTE,pre);
+    pGenerateMipmap(GL_TEXTURE_2D);
+    const int x0=vx+(int)(sp->x*sx+0.5),x1=vx+(int)((sp->x+sp->size)*sx+0.5);
+    const int top=(int)(sp->y*sy+0.5),bottom=(int)((sp->y+sp->size)*sy+0.5);
+    const int c0=(int)(sp->clip_y0*sy+0.5),c1=(int)(sp->clip_y1*sy+0.5);
+    glScissor(vx,vy+vh-c1,vw,c1-c0>0?c1-c0:0);
+    glViewport(x0,vy+vh-bottom,x1-x0,bottom-top);
+    pBindVertexArray(s_vao);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+  }
+  glDisable(GL_SCISSOR_TEST);glDisable(GL_BLEND);
 }
 void Dkc1WindowsGraphicsDraw(const uint32_t *pixels,int w,int h,int display_width,const Dkc1GraphicsSettings *settings) {
   if(!s_context)return;
@@ -158,6 +231,8 @@ void Dkc1WindowsGraphicsDraw(const uint32_t *pixels,int w,int h,int display_widt
     if(settings->upscaler!=kDkc1UpscalerReconstruct)u[4]=(float)settings->upscaler;
     ok=Pass(settings->upscaler==kDkc1UpscalerReconstruct?Reconstruct:Flat,&s_input,NULL,x,y,vw,vh,u);
   }
+  if(ok&&settings->display==kDkc1DisplayFlat)DrawSprites(x,y,vw,vh,w,h);
+  CaptureWindow(ow,oh);
   if(!ok)fprintf(stderr,"[gl-graphics] render pass failed\n");
 }
 void Dkc1WindowsGraphicsSwap(void){if(s_context)SDL_GL_SwapWindow(s_window);}
@@ -166,6 +241,9 @@ void Dkc1WindowsGraphicsClose(void){
   Target *targets[]={&s_input,&s_lines,&s_beam,&s_glow[0],&s_glow[1],&s_halo[0],&s_halo[1]};
   for(int i=0;i<7;i++){glDeleteTextures(1,&targets[i]->texture);memset(targets[i],0,sizeof(Target));}
   for(int i=0;i<PassCount;i++){pDeleteProgram(s_programs[i]);s_programs[i]=0;}
+  if(s_sprite_program){pDeleteProgram(s_sprite_program);s_sprite_program=0;}
+  if(s_sprite_texture){glDeleteTextures(1,&s_sprite_texture);s_sprite_texture=0;}
+  s_sprite_count=0;
   pDeleteVertexArrays(1,&s_vao);pDeleteFramebuffers(1,&s_fbo);SDL_GL_DeleteContext(s_context);s_context=NULL;
 }
 /* Optional visual check: DKC1_GRAPHICS_TEST_SOURCE names a binary PPM

@@ -43,10 +43,10 @@ void Dkc1MacLoadGraphics(Dkc1GraphicsSettings *s) {
   int *values[]={&s->reconstruct_mode,&s->strength,&s->softness,&s->shading};
   for (int i=0;i<4;i++) if ((v=getenv(keys[i]))) *values[i]=atoi(v);
   Dkc1GraphicsClamp(s);
-  /* Public builds keep these presentation experiments opt-in. A saved
-   * choice applies on launch; individual diagnostic overrides take priority. */
-  const char *aquatic_flags[]={"DKC1_WS_PIXEL_BOUNDARIES","DKC1_WS_LIVE_SCROLL",
-    "DKC1_WS_SCROLL_REBASE","DKC1_WS_WALL_ADJACENCY","DKC1_WS_WALL_SEAMS"};
+  /* Pixel boundaries, live scroll and scroll rebase are on by default in
+   * the shared adapter. The saved choice only opts into the experimental
+   * wall extrapolation; individual diagnostic overrides take priority. */
+  const char *aquatic_flags[]={"DKC1_WS_WALL_ADJACENCY","DKC1_WS_WALL_SEAMS"};
   for (size_t i=0;i<sizeof aquatic_flags/sizeof *aquatic_flags;i++)
     setenv(aquatic_flags[i],s->aquatic_fixes ? "1" : "0",0);
 }
@@ -205,7 +205,7 @@ int Dkc1MacPauseMenuIsOpen(void) { return s_open; }
   [self option:@"fullscreen" title:@"Window mode" labels:@[@"Windowed",@"Full screen"] view:view y:&y max:0];
   [self option:@"aspect" title:@"Aspect ratio" labels:@[@"4:3 (Native)",@"16:10",@"16:9"] view:view y:&y max:0];
   [self option:@"edge" title:@"Level edge" labels:@[@"Reflect terrain",@"Black margins",@"Shift inward",@"Glide inward"] view:view y:&y max:0];
-  [self option:@"aquatic_fixes" title:@"Aquatic widescreen fixes" labels:@[@"Off",@"On (experimental)"] view:view y:&y max:0];
+  [self option:@"aquatic_fixes" title:@"Wall extrapolation" labels:@[@"Off",@"On (experimental)"] view:view y:&y max:0];
   [self text:@"Restart the app to apply. Improves water-level scenery and scrolling; coverage is still being tested." view:view y:&y height:44];
   [self heading:@"Audio" view:view y:&y];
   [self option:@"audio_enabled" title:@"Audio" labels:@[@"Muted",@"Enabled"] view:view y:&y max:0];
