@@ -1890,16 +1890,21 @@ static int L_SetActor(lua_State *L) {
   return luaL_error(L, "unknown actor field '%s'", field);
 }
 
+/* Actor X runs with the camera. Actor Y grows upward from a per-level base
+ * held in $4A ($0200 on land, $7000 in the water levels) while the camera Y
+ * ($0895) grows downward: the game's own sprite code (80:A1C0) draws at
+ * $4A - Y - $0895. The 2-pixel lift matches the ghost art's anchor, as
+ * measured on Jungle Hijinxs. 16-bit wrapping arithmetic, as in the game. */
+static int WorldToScreenY(int y) {
+  return (int16_t)(uint16_t)(Read16(0x004a) - 2 - y - Read16(0x0895));
+}
+
 static int L_WorldToScreen(lua_State *L) {
   const lua_Integer x = luaL_checkinteger(L, 1);
   const lua_Integer y = luaL_checkinteger(L, 2);
-  /* Actor X runs with the camera; actor Y grows upward from a 510-pixel
-   * baseline while the camera Y ($0895) grows downward. Measured on Jungle
-   * Hijinxs (ground, palm tops and a moving camera); other level heights
-   * are unverified, hence "experimental" in the docs. */
   const int extra = (Dkc1VideoWidth() - 256) / 2;
   lua_pushinteger(L, x - Read16(0x088b) + extra);
-  lua_pushinteger(L, 510 - y - (int16_t)Read16(0x0895));
+  lua_pushinteger(L, WorldToScreenY((int)y));
   return 2;
 }
 
@@ -2221,7 +2226,8 @@ static void SharedWorldService(void) {
   }
   if (!shared) return;
   Dkc1NetWorld local, merged;
-  Dkc1CoopWorldFrame(s_net_local.in_level, s_net_local.x, s_net_local.y, &local);
+  s_game_writes += (uint32_t)Dkc1CoopWorldFrame(s_net_local.in_level, s_net_local.x,
+                                                s_net_local.y, &local);
   if (++frames % 10 == 0) Dkc1NetSendWorld(&local);
   if (Dkc1NetTakeWorld(&merged)) {
     /* Counted like mod writes: RetroAchievements waits meanwhile. */
@@ -2245,7 +2251,7 @@ static bool GhostScreen(const Dkc1NetPlayerState *st, int *sx, int *sy) {
     return false;
   /* The same mapping as dkc.world_to_screen. */
   *sx = st->x - Read16(0x088b) + (Dkc1VideoWidth() - 256) / 2;
-  *sy = 510 - st->y - (int16_t)Read16(0x0895);
+  *sy = WorldToScreenY(st->y);
   return true;
 }
 

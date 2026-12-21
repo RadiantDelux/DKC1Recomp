@@ -37,7 +37,9 @@ typedef struct Dkc1NetWorld {
   uint8_t consumed[kDkc1NetConsumedSize];
   uint8_t progress[kDkc1NetProgressSize];
   uint8_t has_progress; /* 0 while the player has no game file loaded */
+  uint8_t boss_hp;      /* hits the room's boss still needs, kDkc1NetNoBoss if none */
 } Dkc1NetWorld;
+enum { kDkc1NetNoBoss = 0xff };
 
 typedef struct Dkc1NetPeer {
   bool present;

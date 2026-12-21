@@ -194,7 +194,7 @@ same rules but were not played to the end.
 | `dkc.actors()` | List of active actors |
 | `dkc.actor(slot)` | One actor by slot (even offset `$02..$32`) |
 | `dkc.set_actor(slot, field, value)` | Writes a field: those of the actor table or any of `dkc.actor_fields` |
-| `dkc.world_to_screen(x, y)` | An actor's position on screen (**experimental**: measured in Jungle Hijinxs) |
+| `dkc.world_to_screen(x, y)` | An actor's position on screen (uses the level's own Y base, so it also works in the water levels) |
 | `dkc.wram.<Name>` | Named addresses from the RAM map (`dkc1_wram_gen.h`) |
 | `dkc.actor_fields.<Name>` | Base of each actor field (address = base + slot) |
 
@@ -274,15 +274,23 @@ the game. Then, besides the ghosts:
   (`$0583-$0682`: cleared levels, the Kong who cleared them and the bonus
   rooms found) of every player is merged with OR, so a level anyone
   clears is cleared for everyone. It applies to whichever file each
-  player has loaded, and is saved with it.
+  player has loaded, and is saved with it. The world map opens the paths
+  of those levels at once, the way a clear does (BC:B9C6 on the path list
+  at `$B8:9853`), so nobody has to reload the file.
 - **Defeated enemies and taken items** are shared between players in the
   same room: Kritters, Klumps, Neckys, Zingers, Klaptraps, Slippas,
   Armies, Krushas, Gnawtys, Manky Kongs, Chomps, Bitesizes, Squidges,
-  Rockkrocs, banana bunches, KONG letters, life balloons and animal
-  tokens. An object another player used up never
+  Rockkrocs, banana bunches, life balloons and animal tokens. An object another player used up never
   appears, or vanishes if it is on screen. One that touches your Kong
   waits (it may be held or ridden).
-- Barrels, animal crates, invincible enemies, bosses and the game's
+- **Boss health** is shared for Very Gnawty and Really Gnawty: every
+  stomp anyone lands counts for everyone in the lair. A hit someone else
+  landed plays the boss's hurt animation in your game (what B6:DB9B does),
+  and the boss's own code counts it, so it also falls the normal way. The
+  other bosses (Master Necky, Master Necky Snr., Queen B., Dumb Drum and
+  King K. Rool) are still fought separately; beating one clears the level
+  for everyone through the shared progress.
+- KONG letters, barrels, animal crates, invincible enemies and the game's
   helper objects stay local, and so do single bananas.
 - Objects used up in a room are forgotten two seconds after the last
   player leaves it, so replaying a level brings them back.
@@ -313,7 +321,7 @@ How it works:
   forward that **UDP** port on the router to the host's computer. Clients
   send to the host and the host relays to everyone else.
 - Every player sends their state once per frame (17 bytes); in a shared
-  world also their world every 10 frames (297 bytes), and the host sends
+  world also their world every 10 frames (298 bytes), and the host sends
   each player the merged world for their room. The host drops a player
   after 10 seconds without packets, and a client gives up after 10
   seconds without an answer.

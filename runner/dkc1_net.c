@@ -24,7 +24,7 @@ typedef int NetSocket;
 
 /* Wire format: "DKN" + protocol version, packet type, sender id, payload.
  * Multi-byte values are little-endian. */
-enum { kProtocol = 2 }; /* 2: sixteen players, shared world */
+enum { kProtocol = 3 }; /* 2: sixteen players, shared world; 3: shared bosses */
 enum {
   kPacketHello = 1,   /* client -> host: name */
   kPacketWelcome,     /* host -> client: your id */
@@ -45,7 +45,7 @@ enum {
   kRosterFrames = 60,
   kRepeat = 3,          /* chat and goodbyes are sent this many times */
   kMaxEvents = 32,
-  kWorldPayload = 3 + kDkc1NetConsumedSize + kDkc1NetProgressSize,
+  kWorldPayload = 4 + kDkc1NetConsumedSize + kDkc1NetProgressSize,
   kMaxRooms = 64,
   kRoomForgetFrames = 120, /* a room nobody is in is forgotten after 2 s */
 };
@@ -53,6 +53,7 @@ enum {
 typedef struct Room {
   uint16_t room; /* 0: free */
   uint8_t consumed[kDkc1NetConsumedSize];
+  uint8_t boss_hp; /* the fewest hits left anyone reported */
   uint32_t idle_frames;
 } Room;
 
@@ -337,6 +338,7 @@ static size_t PutWorld(uint8_t *p, const Dkc1NetWorld *w) {
   p[2] = w->has_progress ? 1 : 0;
   memcpy(p + 3, w->consumed, kDkc1NetConsumedSize);
   memcpy(p + 3 + kDkc1NetConsumedSize, w->progress, kDkc1NetProgressSize);
+  p[3 + kDkc1NetConsumedSize + kDkc1NetProgressSize] = w->boss_hp;
   return kWorldPayload;
 }
 
@@ -346,6 +348,7 @@ static bool ParseWorld(const uint8_t *p, size_t len, Dkc1NetWorld *w) {
   w->has_progress = p[2] & 1;
   memcpy(w->consumed, p + 3, kDkc1NetConsumedSize);
   memcpy(w->progress, p + 3 + kDkc1NetConsumedSize, kDkc1NetProgressSize);
+  w->boss_hp = p[3 + kDkc1NetConsumedSize + kDkc1NetProgressSize];
   return true;
 }
 
@@ -358,6 +361,7 @@ static Room *FindRoom(uint16_t room, bool create) {
   if (!create || !free_room) return NULL;
   memset(free_room, 0, sizeof *free_room);
   free_room->room = room;
+  free_room->boss_hp = kDkc1NetNoBoss;
   return free_room;
 }
 
@@ -372,6 +376,7 @@ static void MergeWorld(int id, const Dkc1NetWorld *w) {
   Room *r = w->room ? FindRoom(w->room, true) : NULL;
   if (r) {
     for (int i = 0; i < kDkc1NetConsumedSize; i++) r->consumed[i] |= w->consumed[i];
+    if (w->boss_hp < r->boss_hp) r->boss_hp = w->boss_hp;
     r->idle_frames = 0;
   }
 }
@@ -380,10 +385,14 @@ static void MergeWorld(int id, const Dkc1NetWorld *w) {
 static void MergedFor(uint16_t room, Dkc1NetWorld *w) {
   memset(w, 0, sizeof *w);
   w->room = room;
+  w->boss_hp = kDkc1NetNoBoss;
   w->has_progress = s_session_net.any_progress;
   memcpy(w->progress, s_session_net.progress, sizeof w->progress);
   const Room *r = room ? FindRoom(room, false) : NULL;
-  if (r) memcpy(w->consumed, r->consumed, sizeof w->consumed);
+  if (r) {
+    memcpy(w->consumed, r->consumed, sizeof w->consumed);
+    w->boss_hp = r->boss_hp;
+  }
 }
 
 static void ForgetEmptyRooms(void) {

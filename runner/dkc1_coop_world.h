@@ -36,8 +36,9 @@ uint16_t Dkc1CoopPlace(uint16_t entrance);
 
 void Dkc1CoopWorldReset(void);
 /* After each game frame: notices the local player's used-up records and
- * fills the world to report. player_x/y: the local Kong. */
-void Dkc1CoopWorldFrame(bool in_level, uint16_t player_x, uint16_t player_y,
+ * fills the world to report. player_x/y: the local Kong. Returns the
+ * memory writes made to replay boss hits. */
+int Dkc1CoopWorldFrame(bool in_level, uint16_t player_x, uint16_t player_y,
                         Dkc1NetWorld *local);
 /* Applies the merged world. Returns how many WRAM writes it made. */
 int Dkc1CoopWorldApply(const Dkc1NetWorld *merged, uint16_t player_x,
