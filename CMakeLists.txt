@@ -163,7 +163,7 @@ function(dkc1_enable_lua_mods target)
     if(DKC1_LUA_MODS)
         target_sources(${target} PRIVATE runner/dkc1_mods.c runner/dkc1_mods_vorbis.c
             runner/dkc1_spawn.c runner/dkc1_net.c runner/dkc1_coop_world.c runner/dkc1_ghost.c
-            runner/dkc1_game_font.c)
+            runner/dkc1_game_font.c runner/dkc1_dk64_assets.c)
         if(WIN32)
             target_link_libraries(${target} PRIVATE ws2_32)
         endif()
@@ -263,6 +263,7 @@ if(APPLE)
         runner/macos_pause_menu.m
         runner/macos_controls.m
         runner/sdl_host.c
+        runner/dkc1_title_scene.c
         runner/macos_metal_presenter.m
         runner/macos_file_picker.m)
     set_source_files_properties(runner/macos_graphics.metal PROPERTIES
@@ -333,7 +334,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         runner/linux_platform.c
         runner/windows_graphics.c
         ${CMAKE_CURRENT_BINARY_DIR}/windows_shaders.h
-        runner/sdl_host.c)
+        runner/sdl_host.c runner/dkc1_title_scene.c)
     target_include_directories(dkc1_linux PRIVATE
         ${CMAKE_CURRENT_BINARY_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/runner
@@ -360,6 +361,7 @@ endif()
 
 if(WIN32)
     set(DKC1_WINDOWS_HOST_SOURCES runner/headless_host.c runner/sdl_host.c
+        runner/dkc1_title_scene.c
         runner/dkc1_haptics.c runner/dkc1_msu1.c runner/desktop_audio_rate.c
         runner/desktop_rewind.c runner/desktop_input.c runner/desktop_refresh.c
         runner/desktop_crt.c runner/desktop_filter.c runner/desktop_graphics.c

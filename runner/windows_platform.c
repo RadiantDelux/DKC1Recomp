@@ -53,7 +53,8 @@ static const Field fields[]={
   * is always black bars, so it is not offered. */
  F(aspect,"Aspect ratio","4:3|-|16:9",0,2,3),
  F(audio_enabled,"Audio","Muted|Enabled",0,1,3),F(volume,"Volume",NULL,0,100,3),
- F(state_slot,"Save-state slot","Slot 1|Slot 2|Slot 3|Slot 4|Slot 5",0,4,3),F(aquatic_fixes,"Wall extrapolation (restart)","Off|Experimental opt-in",0,1,3)
+ F(state_slot,"Save-state slot","Slot 1|Slot 2|Slot 3|Slot 4|Slot 5",0,4,3),F(aquatic_fixes,"Wall extrapolation (restart)","Off|Experimental opt-in",0,1,3),
+ F(launcher,"Start menu at launch","Off|On",0,1,3),F(partner_celebration,"Partner celebration","Off|On",0,1,3)
 };
 #undef F
 static void ConfigPath(void){
@@ -159,10 +160,10 @@ char *Dkc1MacChooseMsu1(void){
 }
 Dkc1MacFullscreenScaling Dkc1MacSavedFullscreenScaling(void){return (Dkc1MacFullscreenScaling)ReadInt(L"Host","Scaling",1);}
 void Dkc1MacSetFullscreenScaling(Dkc1MacFullscreenScaling v){WriteInt(L"Host","Scaling",v);}
-/* Same as Linux: the wide view follows the cartridge camera like 4:3 and
- * leaves what lies past a level wall black. The old saved glide default let
- * planes drift; DKC1_WIDESCREEN_EDGE still overrides this for a run. */
-Dkc1EdgePolicy Dkc1MacSavedWidescreenEdge(void){return kDkc1EdgeBars;}
+/* Same as Linux: near a level wall the wide view slides inward instead of
+ * showing black bars. The old saved glide default let planes drift, so the
+ * saved value is ignored; DKC1_WIDESCREEN_EDGE still overrides this. */
+Dkc1EdgePolicy Dkc1MacSavedWidescreenEdge(void){return kDkc1EdgeShift;}
 void Dkc1MacSetWidescreenEdge(Dkc1EdgePolicy v){WriteInt(L"GraphicsV1","edge",v);}
 
 static void Dark(HWND hwnd){BOOL yes=TRUE;COLORREF color=RGB(28,29,33);DwmSetWindowAttribute(hwnd,20,&yes,sizeof yes);DwmSetWindowAttribute(hwnd,35,&color,sizeof color);}

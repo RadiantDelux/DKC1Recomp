@@ -110,7 +110,8 @@ static const Field fields[] = {
     F(softness), F(shading), F(crt.preset), F(crt.scanlines), F(crt.sharpness),
     F(crt.mask), F(crt.mask_strength), F(crt.glow), F(crt.halation),
     F(crt.curvature), F(window_scale), F(fullscreen), F(aspect), F(edge),
-    F(audio_enabled), F(volume), F(state_slot), F(aquatic_fixes)};
+    F(audio_enabled), F(volume), F(state_slot), F(aquatic_fixes), F(launcher),
+    F(partner_celebration)};
 #undef F
 
 void Dkc1MacSaveGraphics(const Dkc1GraphicsSettings *s) {
@@ -275,12 +276,13 @@ Dkc1MacFullscreenScaling Dkc1MacSavedFullscreenScaling(void) {
 }
 void Dkc1MacSetFullscreenScaling(Dkc1MacFullscreenScaling v) { WriteInt("Host", "Scaling", v); }
 /* Linux has no menu to pick a level-edge policy, so the stored value was only
- * ever the old glide default. Always bars: the wide view stays centered on
- * the cartridge camera exactly like 4:3, and whatever lies past a level wall
- * is left black. Nothing is held or shifted, so no plane can drift.
- * DKC1_WIDESCREEN_EDGE still overrides it for a run (e.g. shift). */
+ * ever the old glide default. Always shift: near a level wall the wide view
+ * slides inward so it never shows past the wall, with no black bars at a
+ * level's start, end or in a boss lair. Its terrain and parallax planes are
+ * pinned to their real scroll, so nothing drifts. DKC1_WIDESCREEN_EDGE still
+ * overrides it for a run (e.g. bars). */
 Dkc1EdgePolicy Dkc1MacSavedWidescreenEdge(void) {
-  return kDkc1EdgeBars;
+  return kDkc1EdgeShift;
 }
 void Dkc1MacSetWidescreenEdge(Dkc1EdgePolicy v) { WriteInt("GraphicsV1", "edge", v); }
 

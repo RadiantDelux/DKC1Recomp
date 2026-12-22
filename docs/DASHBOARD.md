@@ -1,6 +1,6 @@
 # DKC1Recomp regression dashboard
 
-Generated 2026-12-20 17:38 UTC at commit `ea6fd27-dirty`. Regenerate with `python tools/make_dashboard.py` after a regression/sweep cycle.
+Generated 2026-12-22 18:38 UTC at commit `53f6148-dirty`. Regenerate with `python tools/make_dashboard.py` after a regression/sweep cycle.
 
 ## Contracts
 
@@ -52,5 +52,6 @@ _No sweep report; run `python tools/level_sweep.py`._
 | aquatic-fine-scroll-bottom-row-gap | open | Ordinary fine-Y=7 scrolling can expose a short strip of BG2 on the last scanline because the native edge tile guard row was captured only during a cache rebase. The local opt-in correction is validated; whole-game promotion remains pending. | `recipes/coral-bottom-row-guard.json from active Coral root 1eb7355de0dbc3ff8250d526611e0154fe446e590c1c1e43786a57a99e2be316; first miss at relative frame 85, absolute 110691, camera 592/10000` |
 | coral-western-alcove-margin-gaps | open | The western Coral Capers alcove and higher shaft expose right-margin gaps in unused map cells. Separate source-verified local corrections are available; full promotion remains pending. | `build/repros/water-new-junction-20260906/inputs/quicksave.state; frame 541651, mode 3, level $0061, entrance $00BF, camera 127/9797; higher shaft: build/repros/water-upper-alcove-20260906/inputs/quicksave.state, frame 553153, camera 16/9380` |
 | ingame-sram-not-persisted | fixed | Candy in-game saves existed only in process SRAM: desktop hosts never loaded or wrote a battery file, so progress disappeared on restart while save states worked. | `docs/INGAME_SAVES.md; tools/verify_ingame_saves.py with the private pre-Candy entry fixture and fixed 478-frame save input` |
+| misty-mine-fog-stripes-16x9 | fixed | In 16:9 Misty Mine's fog (BG2) was drawn as horizontal stripes wherever the host offsets the planes (the view held at the left wall, the presentation bias easing); in 4:3 it was the normal cloud texture. | `Entry state build/repros/misty/entry.state (sha256 8d8ce4b5699786ec...), SNESRECOMP_INPUT_PLAY=build/repros/misty/run_right.txt, DKC1_WIDESCREEN=1, DKC1_WS_LAYER_BIAS_LOG + DKC1_WS_LAYER_BIAS_LINES=1: BG2 offsets alternate by 4-line band (e.g. +43/+16).` |
 
 Issue lifecycle: edit `docs/KNOWN_ISSUES.json` (set status `fixed` with the fixing commit) and regenerate. A fixed issue regressing shows up here as its contract/sweep line failing.

@@ -26,3 +26,7 @@ reference/*
 !reference/README.md
 recipes/promoted/
 contracts/promoted/
+*.n64
+*.z64
+*.v64
+Donkey Kong 64*.zip

@@ -22,6 +22,21 @@ the same verified clean DKC1 ROM supplies either variant. See
 [Dixie setup and tested scope](docs/DIXIE_MOD.md). The accompanying Mac download
 is the unchanged v0.0.9 build and does not include Dixie or the v0.0.12 save fix.
 
+The following Kong now joins the victory and failure poses instead of
+standing still; `DKC1_PARTNER_CELEBRATION=0` restores the stock behaviour.
+See [partner celebration](docs/PARTNER_CELEBRATION.md).
+
+The desktop builds open the Banana Slamma start menu before the game boots
+(Play, Options, Online, Mods, RetroAchievements, Quit). Behind it, Donkey and Diddy perform
+their cast-stage routine from the end credits in a random level with the
+enemies removed, with the level's music. Play starts the
+game from power-on, and the scene never touches your saves. Options covers graphics, audio,
+control remapping and gameplay settings, and the same pages are in the
+in-game menu. "Start menu at launch" under Gameplay turns it off. If you
+place your own Donkey Kong 64 (USA) ROM next to the DKC ROM, the menus use its
+wood textures, and its dancing menu font for the title and headings. See
+[start menu and DK64 menus](docs/DK64_MENUS.md).
+
 Starting with v0.0.12 on Windows, Candy's in-game saves persist across launches.
 See [save locations, recovery and validation](docs/INGAME_SAVES.md).
 
@@ -128,8 +143,8 @@ With a Visual Studio developer environment available:
 
 The desktop host enables widescreen by default. Set `DKC1_WIDESCREEN=0` for
 the exact 256x224 presentation path. At a level's authored walls the
-4:3 edge stays pinned at the wall and the inward view is released gradually
-over eight margins of travel, so nothing past the level is shown; View >
+wide view slides inward so nothing past the level is shown and no black
+bars appear (Linux and Windows use `shift`, macOS `glide`); View >
 Level Edge on macOS (or `DKC1_WIDESCREEN_EDGE=reflect|bars|shift|glide`)
 switches to a view locked to the camera with the terrain mirrored past the
 wall, black past the wall, or the earlier inward clamp. The headless validator accepts a frame

@@ -126,6 +126,8 @@ Croctopus Chase, so it stays opt-in.
 `DKC1_WIDESCREEN_EDGE=shift` removes the black bar at level walls and boss
 walls. It was rejected because the user asked for identical 4:3 and 16:9
 camera framing, with bars at walls, for stability.
+(Superseded on 2026-12-21: the user asked for the bars to go, and `shift`
+is now the desktop default; see WIDESCREEN.md.)
 
 ### Physical 64-column arena rendering
 

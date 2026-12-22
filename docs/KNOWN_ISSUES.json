@@ -299,6 +299,16 @@
       "expected": "Cartridge-generated SRAM survives graceful exit and a cold file-select/load without a save state; failed writes preserve the previous disk image.",
       "first_seen": "2026-09-13",
       "fixed_note": "v0.0.12: load exact 2048-byte SRAM before boot, atomically persist changed SRAM after successful frames and at normal exit, and report I/O errors. Three native-presentation Candy barrel saves and cold restarts match explicit-import cartridge oracles and return to entrance $00FA. Comparison excludes only source-verified host PCM queue/cursors; guest CPU, DSP synthesis, WRAM/VRAM/CGRAM/OAM/SRAM remain exact. Fixture changes only the pre-entry map destination; no controller-only campaign or Mac binary validation claim."
+    },
+    {
+      "id": "misty-mine-fog-stripes-16x9",
+      "status": "fixed",
+      "summary": "In 16:9 Misty Mine's fog (BG2) was drawn as horizontal stripes wherever the host offsets the planes (the view held at the left wall, the presentation bias easing); in 4:3 it was the normal cloud texture.",
+      "repro": "Entry state build/repros/misty/entry.state (sha256 8d8ce4b5699786ec...), SNESRECOMP_INPUT_PLAY=build/repros/misty/run_right.txt, DKC1_WIDESCREEN=1, DKC1_WS_LAYER_BIAS_LOG + DKC1_WS_LAYER_BIAS_LINES=1: BG2 offsets alternate by 4-line band (e.g. +43/+16).",
+      "evidence": "build/repros/misty/ (bias logs, before/after captures, 40-level matrix on/off under matrix/, 13-level A/B under ab/)",
+      "expected": "Every line of the fog plane gets one parallax ratio and the fog matches its 4:3 look; no other level's output changes.",
+      "first_seen": "2026-12-22",
+      "fixed_note": "Presentation only. dkc1_parallax_table.h left out every other 4-line band of the fog (its HDMA wobble failed the agreement test), so those lines used the 0.5 seed instead of ~1.47. Dkc1FillParallaxGaps gives a missing line the ratio of agreeing measured neighbours (<=8 lines, within 1/16; edges within 4). 40-level matrix: only Misty Mine frames change (56 of 173 of 6920). Game state identical on/off except the host audio counter. DKC1_PARALLAX_GAP_FILL=0 rolls it back. Windows capability floor, transition sentinel and visible-window QA not run."
     }
   ]
 }

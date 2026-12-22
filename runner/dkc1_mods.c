@@ -4,6 +4,7 @@
 
 #include "dkc1_mods.h"
 #include "dkc1_achievements.h"
+#include "dkc1_dk64_assets.h"
 
 #include "dkc1_game_font.h"
 #include "dkc1_mod_font.h"
@@ -25,6 +26,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -747,6 +749,27 @@ static void NetStartFromEnvironment(void);
 static void OnlineLoad(void);
 static void OnlineSetPort(int port);
 
+/* Menu textures from the user's DK64 ROM, once per process. */
+static void LoadDk64Textures(void) {
+  static bool tried;
+  if (tried) return;
+  tried = true;
+  const char *env = getenv("DKC1_DK64_ROM");
+  if (env && !strcmp(env, "0")) return;
+  char path[1024];
+  if (env && *env) {
+    CopyString(path, sizeof path, env);
+  } else if (!Dkc1Dk64Find(s_config.dk64_dirs, s_config.dk64_dir_count, path,
+                           sizeof path)) {
+    return;
+  }
+  char error[160];
+  if (Dkc1Dk64Load(path, error, sizeof error))
+    fprintf(stderr, "[menu] Donkey Kong 64 textures loaded\n");
+  else
+    fprintf(stderr, "[menu] %s: %s\n", path, error);
+}
+
 void Dkc1ModsInit(const Dkc1ModsConfig *config) {
   if (s_initialized) Dkc1ModsShutdown();
   memset(&s_config, 0, sizeof s_config);
@@ -763,6 +786,9 @@ void Dkc1ModsInit(const Dkc1ModsConfig *config) {
   s_initialized = true;
   Dkc1GhostSetRom(s_config.rom, s_config.rom_size);
   Dkc1GameFontLoad(s_config.rom, s_config.rom_size);
+  if (s_config.dk64_dir_count > 4) s_config.dk64_dir_count = 4;
+  LoadDk64Textures();
+  for (int i = 0; i < 4; i++) s_config.dk64_dirs[i] = NULL; /* caller's memory */
   LoadAll();
   int enabled = Dkc1ModsEnabledCount();
   fprintf(stderr, "[mods] %d found, %d enabled\n", s_mod_count, enabled);
@@ -2544,31 +2570,144 @@ static void RegisterApi(lua_State *L) {
 /* ------------------------------------------------------------------------ */
 /* Mods menu                                                                 */
 
-enum { kPageMain, kPageMods, kPageOptions, kPageRa, kPageOnline, kPageCount };
+enum { kPageMain, kPageMods, kPageOptions, kPageRa, kPageOnline,
+       kPageSettings, kPageSettingList, kPageCount };
 
 static struct {
   bool open;
+  bool launcher; /* the start menu: nothing has run yet */
   int page;
   int cursor[kPageCount];
-  int mod; /* index whose options are shown */
-} s_menu;
+  int mod;      /* index whose options are shown */
+  int category; /* kDkc1Setting* shown on kPageSettingList */
+  int capture;  /* host setting waiting for a key or button, or -1 */
+  int capture_frames;
+  int first;    /* first row drawn on kPageSettingList */
+  unsigned tick; /* menu redraws, for the pointer animation */
+} s_menu = {.capture = -1};
 
-/* Main page entries; RetroAchievements only in builds that have it. */
-enum { kMainContinue, kMainMods, kMainOnline, kMainRa, kMainReload, kMainFolder,
-       kMainCount };
+/* Main page entries; RetroAchievements only in builds that have it. The
+ * start menu offers Play and Quit, the in-game menu Continue and the mod
+ * folder tools. */
+enum { kMainContinue, kMainOptions, kMainMods, kMainOnline, kMainRa,
+       kMainReload, kMainFolder, kMainQuit, kMainCount };
 
 static int MainItems(int *ids) {
   int n = 0;
   ids[n++] = kMainContinue;
-  ids[n++] = kMainMods;
-  ids[n++] = kMainOnline;
+  if (s_menu.launcher) {
+    if (s_config.settings) ids[n++] = kMainOptions;
+    ids[n++] = kMainOnline;
+    ids[n++] = kMainMods;
+  } else {
+    if (s_config.settings) ids[n++] = kMainOptions;
+    ids[n++] = kMainMods;
+    ids[n++] = kMainOnline;
+  }
 #ifdef DKC1_HAVE_RCHEEVOS
   ids[n++] = kMainRa;
 #endif
+  if (s_menu.launcher) {
+    if (s_config.quit) ids[n++] = kMainQuit;
+    return n;
+  }
   ids[n++] = kMainReload;
   if (s_config.open_folder) ids[n++] = kMainFolder;
   return n;
 }
+
+/* Host settings of one category, as indexes into s_config.settings. */
+static int SettingRows(int category, int *rows, int max) {
+  const Dkc1HostSettings *hs = s_config.settings;
+  int n = 0;
+  for (int i = 0; hs && i < hs->count && n < max; i++)
+    if (hs->items[i].category == category) rows[n++] = i;
+  return n;
+}
+
+static void SettingAdjust(int index, int direction) {
+  const Dkc1HostSettings *hs = s_config.settings;
+  const Dkc1HostSetting *it = &hs->items[index];
+  int v = hs->get(index);
+  if (it->kind == kDkc1SettingChoice) {
+    int count = 1;
+    for (const char *c = it->choices; c && *c; c++) count += *c == '|';
+    v = (v + direction + count) % count;
+  } else if (it->kind == kDkc1SettingRange) {
+    v += direction * (it->step > 0 ? it->step : 1);
+    if (v < it->min) v = it->min;
+    if (v > it->max) v = it->max;
+  } else {
+    return;
+  }
+  hs->set(index, v);
+}
+
+static void SettingsInput(int action, int *cur) {
+  if (action == kDkc1ModMenuErase) action = kDkc1ModMenuBack;
+  if (s_menu.page == kPageSettings) {
+    if (action == kDkc1ModMenuBack) s_menu.page = kPageMain;
+    if (action == kDkc1ModMenuUp) *cur = (*cur + kDkc1SettingCategoryCount - 1) % kDkc1SettingCategoryCount;
+    if (action == kDkc1ModMenuDown) *cur = (*cur + 1) % kDkc1SettingCategoryCount;
+    if (action == kDkc1ModMenuAccept || action == kDkc1ModMenuRight) {
+      s_menu.category = *cur;
+      s_menu.page = kPageSettingList;
+      s_menu.cursor[kPageSettingList] = 0;
+      s_menu.first = 0;
+    }
+    return;
+  }
+  int rows[64];
+  const int count = SettingRows(s_menu.category, rows, 64);
+  if (action == kDkc1ModMenuBack) {
+    s_menu.page = kPageSettings;
+    return;
+  }
+  if (!count) return;
+  if (action == kDkc1ModMenuUp) *cur = (*cur + count - 1) % count;
+  if (action == kDkc1ModMenuDown) *cur = (*cur + 1) % count;
+  if (*cur >= count) *cur = count - 1;
+  const int index = rows[*cur];
+  const int kind = s_config.settings->items[index].kind;
+  if (action == kDkc1ModMenuLeft) SettingAdjust(index, -1);
+  if (action == kDkc1ModMenuRight) SettingAdjust(index, 1);
+  if (action == kDkc1ModMenuAccept) {
+    if (kind == kDkc1SettingKey || kind == kDkc1SettingButton) {
+      s_menu.capture = index;
+      s_menu.capture_frames = 0;
+    } else if (kind == kDkc1SettingAction) {
+      s_config.settings->set(index, 1);
+    } else {
+      SettingAdjust(index, 1);
+    }
+  }
+}
+
+bool Dkc1ModMenuIsCapturing(void) { return s_menu.open && s_menu.capture >= 0; }
+
+bool Dkc1ModMenuCaptureWantsKey(void) {
+  return Dkc1ModMenuIsCapturing() &&
+         s_config.settings->items[s_menu.capture].kind == kDkc1SettingKey;
+}
+
+void Dkc1ModMenuCapture(int code) {
+  if (!Dkc1ModMenuIsCapturing()) return;
+  if (code > 0) s_config.settings->set(s_menu.capture, code);
+  s_menu.capture = -1;
+}
+
+void Dkc1ModMenuOpenLauncher(void) {
+  if (!s_initialized) return;
+  s_menu.open = true;
+  s_menu.launcher = true;
+  s_menu.page = kPageMain;
+  s_menu.cursor[kPageMain] = 0;
+}
+
+bool Dkc1ModMenuIsLauncher(void) { return s_menu.open && s_menu.launcher; }
+
+static bool s_launcher_live;
+void Dkc1ModMenuSetLauncherLive(bool live) { s_launcher_live = live; }
 
 #ifdef DKC1_HAVE_RCHEEVOS
 /* RetroAchievements page: a login form while logged out, otherwise the
@@ -2899,6 +3038,8 @@ void Dkc1ModMenuOpen(void) {
 }
 void Dkc1ModMenuClose(void) {
   s_menu.open = false;
+  s_menu.launcher = false;
+  s_menu.capture = -1;
   s_online.field = -1;
 #ifdef DKC1_HAVE_RCHEEVOS
   s_ra.field = -1;
@@ -2959,6 +3100,11 @@ void Dkc1ModMenuInput(int action) {
     OnlineInput(action, cur);
     return;
   }
+  if (s_menu.capture >= 0) return; /* the host sends the press elsewhere */
+  if (s_menu.page == kPageSettings || s_menu.page == kPageSettingList) {
+    SettingsInput(action, cur);
+    return;
+  }
   if (action == kDkc1ModMenuErase) action = kDkc1ModMenuBack;
   int main_ids[kMainCount];
   const int main_count = MainItems(main_ids);
@@ -2966,8 +3112,9 @@ void Dkc1ModMenuInput(int action) {
             : s_menu.page == kPageMods ? s_mod_count
             : (s_menu.mod < s_mod_count ? s_mods[s_menu.mod].option_count : 0);
   if (action == kDkc1ModMenuBack) {
-    if (s_menu.page == kPageMain) s_menu.open = false;
-    else s_menu.page = s_menu.page == kPageOptions ? kPageMods : kPageMain;
+    if (s_menu.page == kPageMain) {
+      if (!s_menu.launcher) s_menu.open = false; /* the start menu stays */
+    } else s_menu.page = s_menu.page == kPageOptions ? kPageMods : kPageMain;
     return;
   }
   if (action == kDkc1ModMenuUp && count) *cur = (*cur + count - 1) % count;
@@ -2975,7 +3122,9 @@ void Dkc1ModMenuInput(int action) {
   if (*cur >= count) *cur = count ? count - 1 : 0;
   if (s_menu.page == kPageMain && action == kDkc1ModMenuAccept) {
     const int id = main_ids[*cur];
-    if (id == kMainContinue) s_menu.open = false;
+    if (id == kMainContinue) Dkc1ModMenuClose();
+    else if (id == kMainOptions) s_menu.page = kPageSettings;
+    else if (id == kMainQuit) s_config.quit();
     else if (id == kMainMods) s_menu.page = kPageMods;
     else if (id == kMainOnline) OnlineOpen();
 #ifdef DKC1_HAVE_RCHEEVOS
@@ -3046,6 +3195,178 @@ static int DrawCheckbox(int x, int y, bool checked, uint32_t color) {
   return x + GlyphAdvance(']') + GlyphAdvance(' ');
 }
 
+/* ---- Donkey Kong 64 dressing (dkc1_dk64_assets.h); plain without it ---- */
+
+/* Draws a texture scaled into dw x dh, averaging 4x4 samples per pixel;
+ * shade 256 keeps the colours, lower darkens. */
+static void DrawTextureColumns(const Dkc1Dk64Texture *t, int sx0, int sw,
+                               int dx, int dy, int dw, int dh, bool flip,
+                               int shade) {
+  if (!t || sw <= 0 || dw <= 0 || dh <= 0) return;
+  for (int iy = 0; iy < dh; iy++) {
+    if (dy + iy < 0 || dy + iy >= s_canvas.h) continue;
+    for (int ix = 0; ix < dw; ix++) {
+      if (dx + ix < 0 || dx + ix >= s_canvas.w) continue;
+      uint32_t r = 0, g = 0, b = 0, a = 0;
+      for (int ky = 0; ky < 4; ky++) {
+        const int sy = (int)(((int64_t)(iy * 4 + ky) * 2 + 1) * t->h / ((int64_t)dh * 8));
+        for (int kx = 0; kx < 4; kx++) {
+          int sx = (int)(((int64_t)(ix * 4 + kx) * 2 + 1) * sw / ((int64_t)dw * 8));
+          sx = sx0 + (flip ? sw - 1 - sx : sx);
+          const uint32_t p = t->px[sy * t->w + sx];
+          if (!(p >> 24)) continue;
+          r += (p >> 16) & 255;
+          g += (p >> 8) & 255;
+          b += p & 255;
+          a++;
+        }
+      }
+      if (!a) continue;
+      r = r * (uint32_t)shade / (a * 256);
+      g = g * (uint32_t)shade / (a * 256);
+      b = b * (uint32_t)shade / (a * 256);
+      const uint32_t alpha = a * 255 / 16;
+      BlendPixel(dx + ix, dy + iy, ((255u - alpha) << 24) | r << 16 | g << 8 | b);
+    }
+  }
+}
+
+static void DrawTexture(const Dkc1Dk64Texture *t, int dx, int dy, int dw,
+                        int dh, bool flip, int shade) {
+  if (t) DrawTextureColumns(t, 0, t->w, dx, dy, dw, dh, flip, shade);
+}
+
+/* Text in DK64's menu font, height pixels tall; usable only when every
+ * character has a glyph (capitals, digits, , . : ! - ' ? % &, space). */
+static bool DkTextUsable(const char *text) {
+  if (!Dkc1Dk64Ready()) return false;
+  for (const char *c = text; *c; c++)
+    if (*c != ' ' && !Dkc1Dk64FontGlyph(*c)) return false;
+  return true;
+}
+
+static int DkTextWidth(const char *text, int height) {
+  int w = 0;
+  for (const char *c = text; *c; c++) {
+    const Dkc1Dk64Glyph *g = Dkc1Dk64FontGlyph(*c);
+    w += (g ? g->w : 9) * height / kDk64FontHeight + 1;
+  }
+  return w > 0 ? w - 1 : 0;
+}
+
+/* The letters dance as in DK64's menus: each one bobs on a sine wave a
+ * little behind its left neighbour. dance is the swing in pixels (0: still). */
+static void DrawDkTextShaded(const char *text, int x, int y, int height,
+                             int dance, int shade) {
+  int i = 0;
+  for (const char *c = text; *c; c++, i++) {
+    const Dkc1Dk64Glyph *g = Dkc1Dk64FontGlyph(*c);
+    const int gw = (g ? g->w : 9) * height / kDk64FontHeight;
+    const double phase = (double)s_menu.tick * 0.11 - i * 0.6;
+    const int dy = dance ? (int)lround(sin(phase) * dance) : 0;
+    if (g) DrawTextureColumns(g->strip, g->x, g->w, x, y + dy, gw, height, false, shade);
+    x += gw + 1;
+  }
+}
+
+static void DrawDkText(const char *text, int x, int y, int height, int dance) {
+  DrawDkTextShaded(text, x, y, height, dance, 256);
+}
+
+/* A page title: DK64's font when the ROM gave it, else the outlined game
+ * font at the given scale. Returns the height used. */
+static int DrawHeading(const char *text, int x, int y, int height, int scale) {
+  if (DkTextUsable(text)) {
+    DrawDkText(text, x, y, height, 1);
+    return height;
+  }
+  DrawText(text, x, y, 0x00f0c030u, scale);
+  return kDkc1ModFontHeight * scale;
+}
+
+/* A wooden panel: darkened DK64 planks inside a gold frame, or the plain
+ * translucent fill. */
+static void DrawPanel(int x, int y, int w, int h) {
+  const Dkc1Dk64Texture *plank = Dkc1Dk64Get(kDk64TexPlank);
+  if (!plank) {
+    FillRect(x, y, w, h, 0x264a3220u);
+    FillRect(x, y, w, 1, 0x00f0c030u);
+    FillRect(x, y + h - 1, w, 1, 0x00f0c030u);
+    return;
+  }
+  const int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+  const int x1 = x + w > s_canvas.w ? s_canvas.w : x + w;
+  const int y1 = y + h > s_canvas.h ? s_canvas.h : y + h;
+  for (int yy = y0; yy < y1; yy++) {
+    const uint32_t *row = plank->px + ((yy - y) % plank->h) * plank->w;
+    uint32_t *dst = (uint32_t *)(s_canvas.px + (size_t)yy * s_canvas.pitch);
+    for (int xx = x0; xx < x1; xx++) {
+      const uint32_t p = row[(xx - x) % plank->w];
+      /* About 45% brightness: white text with its outline stays clear. */
+      const uint32_t r = ((p >> 16) & 255) * 115 / 256;
+      const uint32_t g = ((p >> 8) & 255) * 115 / 256;
+      const uint32_t b = (p & 255) * 115 / 256;
+      dst[xx] = (dst[xx] & 0xff000000u) | r << 16 | g << 8 | b;
+    }
+  }
+  const uint32_t dark = 0x00180c04u, gold = 0x00d8a030u, light = 0x00f8d870u;
+  FillRect(x, y, w, 1, dark);
+  FillRect(x, y + h - 1, w, 1, dark);
+  FillRect(x, y, 1, h, dark);
+  FillRect(x + w - 1, y, 1, h, dark);
+  FillRect(x + 1, y + 1, w - 2, 1, light);
+  FillRect(x + 1, y + h - 2, w - 2, 1, gold);
+  FillRect(x + 1, y + 1, 1, h - 2, gold);
+  FillRect(x + w - 2, y + 1, 1, h - 2, gold);
+  FillRect(x + 2, y + 2, w - 4, 1, dark);
+  FillRect(x + 2, y + h - 3, w - 4, 1, dark);
+  FillRect(x + 2, y + 2, 1, h - 4, dark);
+  FillRect(x + w - 3, y + 2, 1, h - 4, dark);
+}
+
+/* The selection pointer in front of a menu row whose label starts at x+10:
+ * DK64's flashing arrow turned to the right, or a ">". */
+static void DrawPointer(bool selected, int x, int y) {
+  if (!selected) return;
+  const Dkc1Dk64Texture *arrow =
+      Dkc1Dk64Get(kDk64TexArrowFirst + (int)(s_menu.tick / 3 % 11));
+  if (arrow) DrawTexture(arrow, x - 6, y + 1, 16, 8, true, 256);
+  else DrawText(">", x, y, 0x00f0c030u, 1);
+}
+
+/* The start menu's full-screen backdrop, scaled once per frame width. */
+static uint32_t s_backdrop[kMaxFrameWidth * kFrameHeight];
+static int s_backdrop_w;
+
+static void DrawBackdrop(void) {
+  const int w = s_canvas.w, h = s_canvas.h;
+  const Dkc1Dk64Texture *wood = Dkc1Dk64Get(kDk64TexWood);
+  if (s_backdrop_w != w) {
+    uint8_t *saved_px = s_canvas.px;
+    const size_t saved_pitch = s_canvas.pitch;
+    s_canvas.px = (uint8_t *)s_backdrop;
+    s_canvas.pitch = (size_t)w * 4;
+    for (int y = 0; y < h; y++) /* plain: a dark brown gradient */
+      for (int x = 0; x < w; x++)
+        s_backdrop[y * w + x] = (uint32_t)(0x20 + y / 8) << 16 |
+                                (uint32_t)(0x12 + y / 14) << 8 | 0x08;
+    if (wood) {
+      /* Cover: fill the frame, crop the longer side, keep proportions. */
+      int dw = w, dh = wood->h * w / wood->w;
+      if (dh < h) { dh = h; dw = wood->w * h / wood->h; }
+      DrawTexture(wood, (w - dw) / 2, (h - dh) / 2, dw, dh, false, 230);
+    }
+    s_canvas.px = saved_px;
+    s_canvas.pitch = saved_pitch;
+    s_backdrop_w = w;
+  }
+  for (int y = 0; y < h; y++) {
+    uint32_t *dst = (uint32_t *)(s_canvas.px + (size_t)y * s_canvas.pitch);
+    for (int x = 0; x < w; x++)
+      dst[x] = (dst[x] & 0xff000000u) | (s_backdrop[y * w + x] & 0xffffffu);
+  }
+}
+
 /* Window-resolution icons (see Dkc1OverlaySprite). */
 enum { kMaxSprites = 32 };
 static Dkc1OverlaySprite s_sprites[kMaxSprites];
@@ -3101,7 +3422,7 @@ static void DrawBadge(const char *key, int x, int y) {
 static void DrawTextField(int x, int y, int w, const char *label,
                           const char *value, bool secret, bool selected,
                           bool editing) {
-  DrawText(selected ? ">" : " ", x, y, kMenuHi, 1);
+  DrawPointer(selected, x, y);
   DrawText(label, x + 10, y, selected ? kMenuHi : kMenuText, 1);
   const int fx = x + 70, fw = w - 70;
   FillRect(fx, y - 2, fw, 13, editing ? 0x30000000u : 0x70000000u);
@@ -3129,14 +3450,12 @@ static void DrawRaPage(void) {
   const int w = s_canvas.w, h = s_canvas.h;
   const int panel_w = w - 16 < 320 ? w - 16 : 320;
   const int x0 = (w - panel_w) / 2, y0 = 8, panel_h = h - 16;
-  FillRect(x0, y0, panel_w, panel_h, kMenuBg);
-  FillRect(x0, y0, panel_w, 1, kMenuHi);
-  FillRect(x0, y0 + panel_h - 1, panel_w, 1, kMenuHi);
+  DrawPanel(x0, y0, panel_w, panel_h);
   const int tx = x0 + 8, max_width = panel_w - 16;
   int y = y0 + 5;
   Dkc1RaStatus st;
   Dkc1AchievementsGetStatus(&st);
-  DrawText("RetroAchievements", tx, y, kMenuHi, 1);
+  DrawHeading("RetroAchievements", tx, y - 2, 14, 1);
 
   if (st.login == kDkc1RaDisabled) {
     WrapText("RetroAchievements is off in this session "
@@ -3164,7 +3483,7 @@ static void DrawRaPage(void) {
     DrawTextField(tx, y, max_width, "Password", s_ra.password, true,
                   !busy && cur == 1, s_ra.field == 1);
     y += 20;
-    DrawText(!busy && cur == 2 ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawPointer(!busy && cur == 2, tx, y);
     DrawText(busy ? "Logging in..." : "Log in", tx + 10, y,
              busy ? kMenuDim : cur == 2 ? kMenuHi : kMenuText, 1);
     y += 18;
@@ -3222,14 +3541,14 @@ static void DrawRaPage(void) {
     if (y + ih > list_bottom) break;
     const bool selected = i == sel;
     if (i == 0) {
-      DrawText(selected ? ">" : " ", tx, y, kMenuHi, 1);
+      DrawPointer(selected, tx, y);
       DrawText("Log out", tx + 10, y, selected ? kMenuHi : kMenuText, 1);
     } else {
       const Dkc1RaRow *r = &s_ra.rows[i - 1];
       if (r->header) {
-        FillRect(tx, y + 5, max_width, 1, kMenuDim);
         const int lw = TextWidth(r->title, 1);
-        FillRect(tx + 8, y, lw + 6, 11, kMenuBg);
+        FillRect(tx, y + 5, 8, 1, kMenuDim);
+        FillRect(tx + 14 + lw, y + 5, max_width - 14 - lw, 1, kMenuDim);
         DrawText(r->title, tx + 11, y, selected ? kMenuHi : kMenuHi, 1);
       } else {
         if (selected) FillRect(tx - 3, y - 1, max_width + 6, ih - 2, 0xb0f0c030u);
@@ -3283,11 +3602,7 @@ static void DrawPopup(bool advance) {
   else if (s_popup.frames < kPopupSlide)
     y = s_canvas.h - (s_canvas.h - rest) * s_popup.frames / kPopupSlide;
   const int x = (s_canvas.w - pw) / 2;
-  FillRect(x, y, pw, ph, 0x184a3220u);
-  FillRect(x, y, pw, 1, kMenuHi);
-  FillRect(x, y + ph - 1, pw, 1, kMenuHi);
-  FillRect(x, y, 1, ph, kMenuHi);
-  FillRect(x + pw - 1, y, 1, ph, kMenuHi);
+  DrawPanel(x, y, pw, ph);
   DrawBadge(s_popup.p.badge, x + 7, y + (ph - DKC1_RA_BADGE_SIZE) / 2);
   const int tx = x + DKC1_RA_BADGE_SIZE + 14, tw = pw - DKC1_RA_BADGE_SIZE - 20;
   char line[200];
@@ -3321,12 +3636,10 @@ static void DrawOnlinePage(void) {
   const int w = s_canvas.w, h = s_canvas.h;
   const int panel_w = w - 16 < 320 ? w - 16 : 320;
   const int x0 = (w - panel_w) / 2, y0 = 8, panel_h = h - 16;
-  FillRect(x0, y0, panel_w, panel_h, kMenuBg);
-  FillRect(x0, y0, panel_w, 1, kMenuHi);
-  FillRect(x0, y0 + panel_h - 1, panel_w, 1, kMenuHi);
+  DrawPanel(x0, y0, panel_w, panel_h);
   const int tx = x0 + 8, max_width = panel_w - 16;
   int y = y0 + 5;
-  DrawText("Online", tx, y, kMenuHi, 1);
+  DrawHeading("Online", tx, y - 2, 14, 1);
   const Dkc1NetMode mode = Dkc1NetGetMode();
   char line[200];
   if (mode == kDkc1NetOff) snprintf(line, sizeof line, "Offline");
@@ -3348,24 +3661,24 @@ static void DrawOnlinePage(void) {
     DrawTextField(tx, y, max_width, "Port", s_online.port, false,
                   cur == kOnlinePort, s_online.field == kOnlinePort);
     y += 18;
-    DrawText(cur == kOnlineShared ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawPointer(cur == kOnlineShared, tx, y);
     int lx = DrawCheckbox(tx + 10, y, shared, cur == kOnlineShared ? kMenuHi : kMenuText);
     DrawText("Shared world (when you host)", lx, y, cur == kOnlineShared ? kMenuHi : kMenuText, 1);
     y += 12;
     WrapText("Level progress, defeated enemies and taken items are shared "
              "by everyone in the game.", tx + 10, y, max_width - 10, 2, kMenuDim);
     y += 24;
-    DrawText(cur == kOnlineHost ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawPointer(cur == kOnlineHost, tx, y);
     DrawText("Host a game", tx + 10, y, cur == kOnlineHost ? kMenuHi : kMenuText, 1);
     y += 13;
-    DrawText(cur == kOnlineJoin ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawPointer(cur == kOnlineJoin, tx, y);
     DrawText("Join the address above", tx + 10, y, cur == kOnlineJoin ? kMenuHi : kMenuText, 1);
     y += 15;
     if (s_online.message[0]) WrapText(s_online.message, tx, y, max_width, 2, kMenuErr);
     else WrapText("Up to 16 players. The host forwards its UDP port on the "
                   "router; the others type its address.", tx, y, max_width, 2, kMenuDim);
   } else {
-    DrawText(cur == kOnlineSharedOn ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawPointer(cur == kOnlineSharedOn, tx, y);
     const uint32_t c = cur == kOnlineSharedOn ? kMenuHi : kMenuText;
     int lx = DrawCheckbox(tx + 10, y, shared, c);
     DrawText(mode == kDkc1NetHosting ? "Shared world" : "Shared world (set by the host)", lx, y, c, 1);
@@ -3373,7 +3686,7 @@ static void DrawOnlinePage(void) {
     DrawTextField(tx, y, max_width, "Chat", s_online.chat, false,
                   cur == kOnlineChat, s_online.field == kOnlineChat);
     y += 16;
-    DrawText(cur == kOnlineLeave ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawPointer(cur == kOnlineLeave, tx, y);
     DrawText("Leave", tx + 10, y, cur == kOnlineLeave ? kMenuHi : kMenuText, 1);
     y += 14;
     if (s_online.message[0]) {
@@ -3407,20 +3720,179 @@ static void DrawOnlinePage(void) {
            tx, y0 + panel_h - 14, max_width, 1, kMenuDim);
 }
 
+static const char *const kCategoryNames[kDkc1SettingCategoryCount] = {
+    "Graphics", "Audio", "Controls", "Gameplay"};
+static const char *const kCategoryHints[kDkc1SettingCategoryCount] = {
+    "Aspect ratio, filters, window and full screen.",
+    "Sound on or off and the volume.",
+    "Keyboard keys and controller buttons.",
+    "Partner celebration, the start menu and more."};
+
+/* The n-th "|"-separated choice. */
+static void ChoiceText(const char *choices, int n, char *out, size_t size) {
+  const char *p = choices ? choices : "";
+  for (; n > 0 && *p; p++) if (*p == '|') n--;
+  size_t len = strcspn(p, "|");
+  if (len >= size) len = size - 1;
+  memcpy(out, p, len);
+  out[len] = 0;
+}
+
+static void DrawSettingsPage(int x0, int y0, int panel_w, int panel_h) {
+  const int tx = x0 + 10, max_width = panel_w - 20;
+  int y = y0 + 8;
+  if (s_menu.page == kPageSettings) {
+    DrawHeading("OPTIONS", tx, y, 20, 2);
+    y += 30;
+    for (int i = 0; i < kDkc1SettingCategoryCount; i++) {
+      const bool sel = s_menu.cursor[kPageSettings] == i;
+      DrawPointer(sel, tx, y);
+      DrawText(kCategoryNames[i], tx + 10, y, sel ? kMenuHi : kMenuText, 1);
+      y += 14;
+    }
+    WrapText(kCategoryHints[s_menu.cursor[kPageSettings]], tx, y + 8,
+             max_width, 2, kMenuDim);
+    WrapText("A: open   B: back", tx, y0 + panel_h - 15, max_width, 1, kMenuDim);
+    return;
+  }
+  const Dkc1HostSettings *hs = s_config.settings;
+  DrawHeading(kCategoryNames[s_menu.category], tx, y, 20, 2);
+  y += 30;
+  int rows[64];
+  const int count = SettingRows(s_menu.category, rows, 64);
+  const int cur = s_menu.cursor[kPageSettingList];
+  const int row_h = 12, visible = (y0 + panel_h - 20 - y) / row_h;
+  if (cur < s_menu.first) s_menu.first = cur;
+  if (cur >= s_menu.first + visible) s_menu.first = cur - visible + 1;
+  if (s_menu.capture >= 0 && ++s_menu.capture_frames > 600) s_menu.capture = -1;
+  for (int r = s_menu.first; r < count && r < s_menu.first + visible; r++) {
+    const int index = rows[r];
+    const Dkc1HostSetting *it = &hs->items[index];
+    const bool sel = r == cur;
+    const uint32_t color = sel ? kMenuHi : kMenuText;
+    DrawPointer(sel, tx, y);
+    char value[96] = "";
+    const int v = hs->get(index);
+    if (it->kind == kDkc1SettingChoice) {
+      char c[64];
+      ChoiceText(it->choices, v, c, sizeof c);
+      snprintf(value, sizeof value, sel ? "< %s >" : "%s", c);
+    } else if (it->kind == kDkc1SettingRange) {
+      snprintf(value, sizeof value, sel ? "< %d >" : "%d", v);
+    } else if (it->kind == kDkc1SettingKey || it->kind == kDkc1SettingButton) {
+      if (s_menu.capture == index)
+        snprintf(value, sizeof value, (s_menu.tick / 20) & 1 ? "Press %s..." : "",
+                 it->kind == kDkc1SettingKey ? "a key" : "a button");
+      else if (hs->describe)
+        hs->describe(index, value, sizeof value);
+    }
+    const int vw = TextWidth(value, 1);
+    char label[96];
+    CopyString(label, sizeof label, it->label);
+    label[FitText(label, max_width - 16 - vw)] = 0;
+    DrawText(label, tx + 10, y, color, 1);
+    DrawText(value, tx + max_width - vw, y, s_menu.capture == index ? kMenuHi : color, 1);
+    y += row_h;
+  }
+  if (count > visible) { /* scroll marks */
+    if (s_menu.first > 0) DrawText("^", x0 + panel_w - 12, y0 + 38, kMenuDim, 1);
+    if (s_menu.first + visible < count)
+      DrawText("v", x0 + panel_w - 12, y0 + panel_h - 28, kMenuDim, 1);
+  }
+  const char *help = s_menu.capture >= 0
+      ? (Dkc1ModMenuCaptureWantsKey() ? "Press the new key   Esc: cancel"
+                                      : "Press the new button   Esc: cancel")
+      : s_menu.category == kDkc1SettingControls ? "A: change   B: back"
+                                                : "</>: change   B: back";
+  WrapText(help, tx, y0 + panel_h - 15, max_width, 1, kMenuDim);
+}
+
+/* The start menu's first page: title over the backdrop, then the entries. */
+static void DrawLauncherMain(void) {
+  const int w = s_canvas.w, h = s_canvas.h;
+  const char *title = "BANANA SLAMMA";
+  const char *sub = "DONKEY KONG COUNTRY";
+  if (DkTextUsable(title)) {
+    int th = 34; /* shrink to fit 4:3 */
+    while (th > 12 && DkTextWidth(title, th) > w - 16) th--;
+    DrawDkText(title, (w - DkTextWidth(title, th)) / 2, 8, th, th / 7);
+    DrawDkText(sub, (w - DkTextWidth(sub, 13)) / 2, 8 + th + 5, 13, 1);
+  } else {
+    DrawText("Banana Slamma", (w - TextWidth("Banana Slamma", 2)) / 2, 14, kMenuHi, 2);
+    DrawText("Donkey Kong Country", (w - TextWidth("Donkey Kong Country", 1)) / 2,
+             40, kMenuText, 1);
+  }
+  int ids[kMainCount];
+  const int n = MainItems(ids);
+  const char *names[kMainCount] = {"Play", "Options", "Mods", "Online",
+                                   "RetroAchievements", "", "", "Quit"};
+  /* The rows use DK64's font too (capitals only, as in its menus), the
+   * chosen one in full colour with its letters dancing; the outlined game
+   * font stays as the fallback without the DK64 ROM. */
+  const char *dk[kMainCount] = {"PLAY", "OPTIONS", "MODS", "ONLINE",
+                                "RETROACHIEVEMENTS", "", "", "QUIT"};
+  bool use_dk = true;
+  for (int i = 0; i < n; i++) use_dk = use_dk && DkTextUsable(dk[ids[i]]);
+  const int dk_h = 12;
+  int widest = 0;
+  for (int i = 0; i < n; i++) {
+    const int lw = use_dk ? DkTextWidth(dk[ids[i]], dk_h) : TextWidth(names[ids[i]], 1);
+    if (lw > widest) widest = lw;
+  }
+  const int row_h = use_dk ? 17 : 15, panel_h = n * row_h + 16;
+  int panel_w = widest + 40 > 150 ? widest + 40 : 150;
+  if (panel_w > w - 8) panel_w = w - 8;
+  const int x0 = (w - panel_w) / 2, y0 = 60 + (h - 60 - 24 - panel_h) / 2;
+  DrawPanel(x0, y0, panel_w, panel_h);
+  int y = y0 + 9;
+  for (int i = 0; i < n; i++) {
+    const bool sel = s_menu.cursor[kPageMain] == i;
+    if (use_dk) {
+      const int lx = x0 + (panel_w - DkTextWidth(dk[ids[i]], dk_h)) / 2;
+      DrawPointer(sel, lx - 10, y + (dk_h - 10) / 2);
+      DrawDkTextShaded(dk[ids[i]], lx, y - 1, dk_h, sel ? 1 : 0, sel ? 256 : 170);
+    } else {
+      const int lx = x0 + (panel_w - TextWidth(names[ids[i]], 1)) / 2;
+      DrawPointer(sel, lx - 10, y);
+      DrawText(names[ids[i]], lx, y, sel ? kMenuHi : kMenuText, 1);
+    }
+    y += row_h;
+  }
+  const char *foot = "A/Enter: select";
+  const char *dk_foot = "A OR ENTER: SELECT"; /* the font has no slash */
+  if (use_dk && DkTextUsable(dk_foot))
+    DrawDkTextShaded(dk_foot, (w - DkTextWidth(dk_foot, 9)) / 2, h - 14, 9, 0, 200);
+  else
+    DrawText(foot, (w - TextWidth(foot, 1)) / 2, h - 14, kMenuDim, 1);
+}
+
 static void DrawMenu(void) {
   const int w = s_canvas.w, h = s_canvas.h;
+  s_menu.tick++;
+  if (s_menu.launcher) {
+    if (s_launcher_live) FillRect(0, 0, w, h, 0x90000000u); /* dim the scene a little */
+    else DrawBackdrop();
+    if (s_menu.page == kPageMain) {
+      DrawLauncherMain();
+      return;
+    }
+  }
+  if (s_menu.page == kPageSettings || s_menu.page == kPageSettingList) {
+    const int panel_w = w - 16 < 280 ? w - 16 : 280;
+    DrawPanel((w - panel_w) / 2, 10, panel_w, h - 20);
+    DrawSettingsPage((w - panel_w) / 2, 10, panel_w, h - 20);
+    return;
+  }
   const int panel_w = w < 248 ? w - 8 : 240;
   const int x0 = (w - panel_w) / 2, y0 = 12;
   const int panel_h = h - 24;
-  FillRect(x0, y0, panel_w, panel_h, kMenuBg);
-  FillRect(x0, y0, panel_w, 1, kMenuHi);
-  FillRect(x0, y0 + panel_h - 1, panel_w, 1, kMenuHi);
+  DrawPanel(x0, y0, panel_w, panel_h);
   const int tx = x0 + 8;
   int y = y0 + 6;
   const int max_width = panel_w - 16;
   const int rows = 12;
   if (s_menu.page == kPageMain) {
-    DrawText("MENU", tx, y, kMenuHi, 2);
+    DrawHeading("MENU", tx, y, 20, 2);
     y += 28;
     char mods_label[64];
     snprintf(mods_label, sizeof mods_label, "Mods (%d of %d enabled)",
@@ -3433,14 +3905,14 @@ static void DrawMenu(void) {
     else if (net == kDkc1NetConnecting) snprintf(online_label, sizeof online_label, "Online (connecting)");
     else snprintf(online_label, sizeof online_label, "Online (%d player%s%s)", players,
                   players == 1 ? "" : "s", Dkc1NetShared() ? ", shared" : "");
-    const char *names[kMainCount] = {"Continue", mods_label, online_label,
-                                     "RetroAchievements", "Reload mods",
-                                     "Open mods folder"};
+    const char *names[kMainCount] = {"Continue", "Options", mods_label,
+                                     online_label, "RetroAchievements",
+                                     "Reload mods", "Open mods folder", "Quit"};
     int ids[kMainCount];
     const int n = MainItems(ids);
     for (int i = 0; i < n; i++) {
       const bool sel = s_menu.cursor[kPageMain] == i;
-      DrawText(sel ? ">" : " ", tx, y, kMenuHi, 1);
+      DrawPointer(sel, tx, y);
       DrawText(names[ids[i]], tx + 10, y, sel ? kMenuHi : kMenuText, 1);
       y += 14;
     }
@@ -3460,7 +3932,7 @@ static void DrawMenu(void) {
     return;
   }
   if (s_menu.page == kPageMods) {
-    DrawText("MODS", tx, y, kMenuHi, 2);
+    DrawHeading("MODS", tx, y, 20, 2);
     y += 26;
     if (!s_mod_count) {
       WrapText("No mods found. Copy a folder with main.lua (or a .lua "
@@ -3479,7 +3951,7 @@ static void DrawMenu(void) {
       snprintf(label, sizeof label, "%s%s", m->name,
                m->L && m->option_count ? " >" : "");
       const uint32_t color = m->errored ? kMenuErr : sel ? kMenuHi : kMenuText;
-      DrawText(sel ? ">" : " ", tx, y, kMenuHi, 1);
+      DrawPointer(sel, tx, y);
       const int lx = DrawCheckbox(tx + 10, y, m->enabled, color);
       label[FitText(label, tx + max_width - lx)] = 0;
       DrawText(label, lx, y, color, 1);
@@ -3517,7 +3989,7 @@ static void DrawMenu(void) {
       snprintf(label, sizeof label, "%s: < %d >", o->name, o->value);
     else
       snprintf(label, sizeof label, "%s", o->name);
-    DrawText(sel ? ">" : " ", tx, y, kMenuHi, 1);
+    DrawPointer(sel, tx, y);
     DrawText(label, lx, y, color, 1);
     y += 12;
   }

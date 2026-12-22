@@ -160,7 +160,15 @@ GDI timing jsonl; summarize with `tools/analyze_pacing.py`),
 repeat, queue, camera, and PPU-scroll jsonl; summarize with
 `tools/analyze_scanout.py` while the app is visibly unobscured),
 `DKC1_WS_TRACE` (per-frame widescreen decision/hash
-jsonl), `DKC1_WRAM_DUMP`=first-last + `DKC1_WRAM_DUMP_PATH` (+optional
+jsonl), `DKC1_PARALLAX_GAP_FILL=0` (rollback/A-B switch: do not fill a
+plane's unmeasured parallax-table lines from agreeing neighbours; default
+on, presentation only), `DKC1_WS_LAYER_BIAS_LOG` (per widened frame: terrain layer,
+presentation bias and each plane's line-0 scroll with the host offset added
+to it, e.g. `768+43`; scroll + offset is the plane's presented position;
+`DKC1_WS_LAYER_BIAS_LINES=1` logs every scanline with a `K frame level
+source` scene key per frame, the input of `tools/build_parallax_table.py`,
+which regenerates `runner/dkc1_parallax_table.h`),
+`DKC1_WRAM_DUMP`=first-last + `DKC1_WRAM_DUMP_PATH` (+optional
 `_RANGES`) raw WRAM frames, `DKC1_WRAM_HASH_LOG` (per-frame WRAM
 fingerprint), `DKC1_WRAM_OUTPUT`/`DKC1_VRAM_OUTPUT` (final memory),
 `DKC1_OAM_LOG` (shadow+PPU OAM per frame), `DKC1_LIFECYCLE_TRACE`
@@ -471,7 +479,21 @@ states after 1500 frames. Switches, all default-off:
 - `DKC1_RA_DEBUG=1` saves the RetroAchievements definitions and a
   per-frame trigger state log under `<user dir>/ra-debug/`. Default off.
 - `DKC1_MODS_MENU` plus `DKC1_MODS_MENU_FRAME` replay overlay-menu keys in the
-  desktop host: `u d l r a b`, `x` to erase, `[text]` to type.
+  desktop host: `u d l r a b`, `x` to erase, `[text]` to type. With
+  `DKC1_LAUNCHER=1` the keys drive the start menu before the first frame.
+- `DKC1_LAUNCHER=0|1` overrides the "Start menu at launch" setting. Without
+  it, the start menu is skipped whenever a state, script, input playback,
+  smoke test, menu/console test or `DKC1_START_PAUSED` drives the run.
+- `DKC1_DK64_ROM=<path>` names the Donkey Kong 64 (USA) ROM (`.z64`, `.n64`,
+  `.v64` or a `.zip`) whose textures dress the menus; `DKC1_DK64_ROM=0` keeps
+  the plain look. Without it the ROM is looked for next to the DKC ROM, in
+  the user folder and next to the executable. See `docs/DK64_MENUS.md`.
+- `DKC1_TITLE_SCENE=0` keeps the start menu on its static backdrop instead
+  of the live scene (Donkey and Diddy playing their credits routine in a random enemy-free level,
+  run
+  hidden from a power-on snapshot that Play and Quit restore). In the start
+  menu `DKC1_MODS_MENU_FRAME` counts host loop ticks, so a test can let the
+  scene run before choosing Play.
 - `DKC1_CAPTURE_TICKS=n,m` with `DKC1_CAPTURE_PREFIX` writes the presented
   image as PPM at host loop iterations, which keep counting while the menu
   holds the game. With the OpenGL presenter it also writes `PREFIXwin_N.ppm`,
@@ -506,6 +528,9 @@ the paused local candidate bundle.
 - `DKC1_ASSIST_TEST_INPUT=<input file>`: default-off Mac-only host-action schedule using the existing hex/repetition format; masks 1=rewind, 2=fast-forward, 4=quick-save, 8=quick-load. It enables Assist only for that run. Save/load actions operate the normal quicksave path; do not use those bits against a tester's only state. `DKC1_ASSIST_TEST_LOG=<path>` optionally records host tick, host/guest frame, pops, and history depth. Gameplay playback stays independent and is abandoned after a rewind/load.
 - `DKC1_PAUSE_AFTER_FRAME=<positive host frame>`: default-off Mac exact-frame pause. Clears gameplay and host-action schedules and stops sound/rumble; preserves the actual submitted pixels for window capture. `DKC1_SAVESTATE_OUTPUT` also works at graceful Mac shutdown. Use private paths, not the user's normal slots.
 - `DKC1_PACING_LOG` adds `audio_ratio`, `audio_fill_average`, and `audio_target_frames`. Canonical production is unchanged; only mixed host PCM is resampled. `DKC1_SCANOUT_LOG` repeat goal 0 means unqualified/non-integer cadence using target timestamps; goals 1–4 are qualified divisors.
+- `DKC1_PARTNER_CELEBRATION=0`: turns off the partner celebration hook (on by default, not in the Dixie variant): the following Kong copies the leader's victory/failure pose instead of parking in state `$0C`. See `docs/PARTNER_CELEBRATION.md`.
+- `DKC1_FRAME_HASH_LOG=<path>`: headless only, default-off. Writes `<frame> <fnv1a64>` for the whole framebuffer every frame. Use it to prove a renderer change byte-identical on every frame, not just the last (see `docs/HOST_PACING.md` "PPU line renderer").
+- `DKC1_AUDIO_DEVICE_RATE=<8000-192000>`: SDL desktop host. Overrides the device rate, which otherwise is the default output's own rate, so the engine's band-limited resampler is the only conversion. 32040 reproduces the old path where SDL converted. The queue servo now changes the requested frame count instead of re-interpolating. See `docs/HOST_PACING.md` "Output resampling and CPU cost".
 - Flight bundles and post-failure input tails preserve both controllers as six-digit masks. The verifier accepts both historical three-digit and new six-digit masks. Existing bundle schema and hashes remain valid.
 
 ## Mac graphics presentation checks (2026-09-06)

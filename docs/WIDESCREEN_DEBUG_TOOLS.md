@@ -995,7 +995,7 @@ floor remains unpassed because 36 required clean anchors are unavailable.
 - Native **Game → Controls and Assist…** exposes source routing, remapping, analog deadzones, and opt-in rewind/3× fast-forward. Default Assist holds: Backspace/Tab or left/right triggers. Game time remains canonical. Rewind memory is capped at 128 MiB; actual history duration depends on serialized-state capacity. See `docs/HOST_ADOPTION_IMPLEMENTATION.md`.
 - `DKC1_ASSIST_TEST_INPUT=<input file>`: default-off Mac-only host-action schedule using the existing hex/repetition format; masks 1=rewind, 2=fast-forward, 4=quick-save, 8=quick-load. It enables Assist only for that run. Save/load actions operate the normal quicksave path; do not use those bits against a tester's only state. `DKC1_ASSIST_TEST_LOG=<path>` optionally records host tick, host/guest frame, pops, and history depth. Gameplay playback stays independent and is abandoned after a rewind/load.
 - `DKC1_PAUSE_AFTER_FRAME=<positive host frame>`: default-off Mac exact-frame pause. Clears gameplay and host-action schedules and stops sound/rumble; preserves the actual submitted pixels for window capture. `DKC1_SAVESTATE_OUTPUT` also works at graceful Mac shutdown. Use private paths, not the user's normal slots.
-- `DKC1_PACING_LOG` adds `audio_ratio`, `audio_fill_average`, and `audio_target_frames`. Canonical production is unchanged; only mixed host PCM is resampled. `DKC1_SCANOUT_LOG` repeat goal 0 means unqualified/non-integer cadence using target timestamps; goals 1–4 are qualified divisors.
+- `DKC1_PACING_LOG` adds `audio_ratio`, `audio_fill_average`, and `audio_target_frames`. Canonical production is unchanged; only mixed host PCM is resampled. Since 2026-12-21 `audio_ratio` scales the frame count requested from the engine rather than driving a second interpolation. `DKC1_FRAME_HASH_LOG=<path>` (headless, default-off) writes a per-frame framebuffer FNV-1a hash for whole-run image A/B. `DKC1_AUDIO_DEVICE_RATE` overrides the SDL device rate (default: the output's own rate). See `docs/HOST_PACING.md`. `DKC1_SCANOUT_LOG` repeat goal 0 means unqualified/non-integer cadence using target timestamps; goals 1–4 are qualified divisors.
 - Flight bundles and post-failure input tails preserve both controllers as six-digit masks. The verifier accepts both historical three-digit and new six-digit masks. Existing bundle schema and hashes remain valid.
 
 ## Mac graphics and pause-menu diagnostics (September 6, 2026)
@@ -1034,3 +1034,29 @@ overrides still win. It does not apply while the pause panel is
 open. Public bundles have no `LSEnvironment`; clean-user defaults remain off.
 `DKC1_BUILD_DIR` optionally selects an isolated `build_macos.sh` output tree
 so packaging does not remove a running playtest bundle.
+
+## Per-plane presentation offset log
+
+`DKC1_WS_LAYER_BIAS_LOG=path` (default off, presentation-only) writes one
+line per widened frame: SNES frame, `t<terrain layer>`, `b<presentation
+bias>`, then for BG1-BG4 the line-0 cartridge scroll and the offset the host
+adds (`896+22`). The sum is the plane's presented position, so a plane that
+should stand still while the view is held at a wall shows a step of zero,
+and a self-moving plane (rain) shows its own speed. Used for the 2026-12-21
+held-plane fix in [WIDESCREEN.md](WIDESCREEN.md).
+
+With `DKC1_WS_LAYER_BIAS_LINES=1` the log covers every scanline instead:
+each frame starts with `K <frame> <level> <source signature hex>`, then one
+`<frame> L<line> t<terrain> b<bias> ...` row per line (about 25 MB per 3,000
+frames). `tools/build_parallax_table.py` reduces such logs to the parallax
+ratio table:
+
+```bash
+python3 tools/build_parallax_table.py --json level.json lb.log
+python3 tools/build_parallax_table.py --merge runner/dkc1_parallax_table.h *.json
+```
+
+`--json` keeps the per-line samples of one log so the large log can be
+deleted; `--merge` combines them and writes the header. A line is written
+only when it has 64 pixels of camera travel and every sample agrees with
+one ratio within a pixel.

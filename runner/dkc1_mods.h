@@ -42,6 +42,37 @@ enum {
   kDkc1ConsoleDown,
 };
 
+/* Host settings shown on the menu's Options pages. The host owns the values;
+ * the menu only reads and changes them through Dkc1HostSettings. */
+enum {
+  kDkc1SettingGraphics,
+  kDkc1SettingAudio,
+  kDkc1SettingControls,
+  kDkc1SettingGameplay,
+  kDkc1SettingCategoryCount,
+};
+enum {
+  kDkc1SettingChoice,  /* value indexes choices ("Off|On") */
+  kDkc1SettingRange,   /* min..max in steps of step */
+  kDkc1SettingKey,     /* keyboard binding: Accept waits for a key */
+  kDkc1SettingButton,  /* controller binding: Accept waits for a button */
+  kDkc1SettingAction,  /* Accept calls set(index, 1) */
+};
+typedef struct Dkc1HostSetting {
+  int category, kind;
+  const char *label;
+  const char *choices;
+  int min, max, step;
+} Dkc1HostSetting;
+typedef struct Dkc1HostSettings {
+  const Dkc1HostSetting *items;
+  int count;
+  int (*get)(int index);
+  void (*set)(int index, int value);
+  /* Text for a binding's current value ("Left Shift", "A"...). */
+  void (*describe)(int index, char *out, size_t size);
+} Dkc1HostSettings;
+
 typedef struct Dkc1ModsConfig {
   /* Folders scanned for mods, highest priority first (a mod id found in an
    * earlier folder hides the same id in later ones). */
@@ -63,6 +94,15 @@ typedef struct Dkc1ModsConfig {
   void (*rumble)(float strength, int milliseconds);
   /* Reload an enabled mod by itself when its files change on disk. */
   bool watch_files;
+  /* Optional: the Options pages. */
+  const Dkc1HostSettings *settings;
+  /* Optional: the start menu's Quit. */
+  void (*quit)(void);
+  /* Folders searched for the user's Donkey Kong 64 ROM, whose textures
+   * dress the menus (see dkc1_dk64_assets.h). DKC1_DK64_ROM names the file
+   * directly; DKC1_DK64_ROM=0 keeps the plain look. */
+  const char *dk64_dirs[4];
+  int dk64_dir_count;
 } Dkc1ModsConfig;
 
 #ifdef DKC1_HAVE_LUA
@@ -93,6 +133,20 @@ void Dkc1ModsSetHiresSprites(bool enabled);
 int Dkc1ModsOverlaySprites(const Dkc1OverlaySprite **sprites);
 /* Opens the overlay menu straight on the RetroAchievements page. */
 void Dkc1ModMenuOpenRetroAchievements(void);
+/* The start menu: the menu over a full-screen backdrop, shown before the
+ * first frame. Play closes it; Back does not. */
+void Dkc1ModMenuOpenLauncher(void);
+bool Dkc1ModMenuIsLauncher(void);
+/* True while the frame under the start menu is the live title scene
+ * (dkc1_title_scene.h) rather than nothing: the menu then dims it instead of
+ * drawing its own backdrop. */
+void Dkc1ModMenuSetLauncherLive(bool live);
+/* While a Controls row waits for its new key or button, the host sends the
+ * next press here instead of as menu input: SDL scancode for keys,
+ * DKC1_PAD_BUTTON(code) for buttons, 0 to cancel. */
+bool Dkc1ModMenuIsCapturing(void);
+bool Dkc1ModMenuCaptureWantsKey(void);
+void Dkc1ModMenuCapture(int code);
 void Dkc1ModMenuText(const char *utf8);
 int Dkc1ModsEnabledCount(void);
 /* Adds mod sounds and music into interleaved stereo game audio. */
@@ -131,6 +185,12 @@ static inline int Dkc1ModsOverlaySprites(const Dkc1OverlaySprite **s) {
   return 0;
 }
 static inline void Dkc1ModMenuOpenRetroAchievements(void) {}
+static inline void Dkc1ModMenuOpenLauncher(void) {}
+static inline bool Dkc1ModMenuIsLauncher(void) { return false; }
+static inline void Dkc1ModMenuSetLauncherLive(bool l) { (void)l; }
+static inline bool Dkc1ModMenuIsCapturing(void) { return false; }
+static inline bool Dkc1ModMenuCaptureWantsKey(void) { return false; }
+static inline void Dkc1ModMenuCapture(int c) { (void)c; }
 static inline void Dkc1ModMenuText(const char *t) { (void)t; }
 static inline int Dkc1ModsEnabledCount(void) { return 0; }
 static inline void Dkc1ModsMixAudio(int16_t *s, int f, int c, int r) {

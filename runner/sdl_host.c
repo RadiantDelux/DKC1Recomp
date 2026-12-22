@@ -17,6 +17,8 @@
 #include "dkc1_script.h"
 #include "dkc1_video.h"
 #include "dkc1_mods.h"
+#include "dkc1_title_scene.h"
+#include <time.h>
 #include "dkc1_achievements.h"
 #include "input_playback.h"
 #include "desktop_audio_rate.h"
@@ -75,12 +77,12 @@
 enum {
   kSnesPixelAspectNumerator = 7,
   kSnesPixelAspectDenominator = 6,
-  kAudioRate = 32040,
+  kAudioRate = 32040, /* S-DSP native rate */
   kAudioChannels = 2,
-  kAudioScratchFrames = 1024,
-  kAudioFramesPerBlock = 536,
+  /* One host frame of output at up to 192 kHz plus the servo's margin. */
+  kAudioScratchFrames = 4096,
+  kAudioFramesPerBlock = 536, /* natives per emulated frame, rounded up */
   kAudioRingStartFrames = 2136,
-  kAudioMaximumQueuedFrames = kAudioRate / 4,
 };
 
 static const double kHostPresentationFramesPerSecond = 60.0;
@@ -89,7 +91,19 @@ static int s_sram_error_reported;
 static const double kMacNativeDisplayFramesPerSecond = 120.0;
 static const double kHostWorkGuardSeconds = 0.006;
 static const double kMacSubmitLeadSeconds = 0.004;
+/* Busy-wait tail before a presentation deadline. The OS sleep covers the rest
+ * of the wait; the spin only absorbs its wake-up lateness, which is measured
+ * at under 0.65 ms (p99.9) for absolute clock_nanosleep on Linux. Windows'
+ * high-resolution waitable timer is coarser, and the macOS value is the one
+ * the display-link pacing was tuned with. Every spun millisecond is a
+ * millisecond of a core burnt per wait. */
+#if defined(__APPLE__)
 static const double kMacFinalSpinSeconds = 0.0015;
+#elif defined(_WIN32)
+static const double kMacFinalSpinSeconds = 0.0010;
+#else
+static const double kMacFinalSpinSeconds = 0.00075;
+#endif
 
 enum {
   kHapticRequestNone = 0,
@@ -184,8 +198,11 @@ static int s_fast_forward, s_rewinding;
 static Dkc1RewindHistory s_rewind;
 static uint8_t *s_rewind_scratch;
 static size_t s_rewind_state_capacity;
-static Dkc1AudioStretch s_audio_stretch;
-static int16_t s_audio_output[(kAudioScratchFrames + 16) * kAudioChannels];
+/* Device rate the engine resamples to. The S-DSP's 32040 Hz output is
+ * converted exactly once, by the engine's band-limited resampler, straight to
+ * the rate the hardware runs at; asking SDL for 32040 would add SDL's own
+ * conversion after it. */
+static int s_audio_device_rate = kAudioRate;
 static double s_audio_fill_average = -1.0;
 static double s_audio_target_frames, s_audio_ratio = 1.0;
 static unsigned long s_rewind_pops;
@@ -259,7 +276,7 @@ static long s_menu_test_frame, s_loop_tick;
 static void RunMenuTestKeys(void) {
   const char *keys = getenv("DKC1_MODS_MENU");
   if (!keys || !*keys) return;
-  Dkc1ModMenuOpen();
+  if (!Dkc1ModMenuIsOpen()) Dkc1ModMenuOpen();
   for (const char *k = keys; *k; k++) {
     if (*k == '[') {
       char text[128];
@@ -421,13 +438,18 @@ static void FramePacerCpuRelax(void) {
  * display target into alternating short/long Metal submissions. Relative
  * millisecond sleeps still accumulate phase error, so keep the deadline
  * absolute and absorb only the observed final-wake variance here. */
-static void FramePacerWaitUntil(double deadline, double frequency) {
-  const double spin_ticks = frequency * kMacFinalSpinSeconds;
+static void FramePacerWaitUntilSpin(double deadline, double frequency,
+                                    double spin_seconds) {
+  const double spin_ticks = frequency * spin_seconds;
   double now = FramePacerNow();
   if (deadline - now > spin_ticks)
     (void)mach_wait_until((uint64_t)(deadline - spin_ticks));
   while (FramePacerNow() < deadline)
     FramePacerCpuRelax();
+}
+
+static void FramePacerWaitUntil(double deadline, double frequency) {
+  FramePacerWaitUntilSpin(deadline, frequency, kMacFinalSpinSeconds);
 }
 
 static void FramePacerInit(Dkc1FramePacer *pacer) {
@@ -483,7 +505,9 @@ static void FramePacerWaitForWorkWindow(Dkc1FramePacer *pacer) {
     reserve = maximum;
   const double work_deadline = pacer->next_deadline - reserve;
   pacer->last_work_reserve_ticks = reserve;
-  FramePacerWaitUntil(work_deadline, pacer->frequency);
+  /* No busy-wait: waking a little late here only trims the guard above, it
+   * does not move the presentation, so the OS sleep alone is precise enough. */
+  FramePacerWaitUntilSpin(work_deadline, pacer->frequency, 0.0);
   const double wake_lateness = FramePacerNow() - work_deadline;
   pacer->last_wake_lateness_ticks = wake_lateness;
   if (wake_lateness > pacer->frequency / 500.0 &&
@@ -904,20 +928,20 @@ static void UpdateWindowTitle(void) {
   char title[512];
   if (!EnvironmentEnabled("DKC1_LIVE_TITLE")) {
     snprintf(title, sizeof title,
-             "DKC1Recomp %s | %s | %s | %s | %s",
+             "Banana Slamma %s | %s | %s | %s | %s",
              DKC1_BUILD_COMMIT, s_paused ? "PAUSED" : "running",
              AspectName(Dkc1VideoGetAspect()),
              LayerName(Dkc1DebugLayerMask()), s_status);
   } else if (s_present_fps > 0.0) {
     snprintf(title, sizeof title,
-             "DKC1Recomp %s | frame %ld | %.1f FPS | %s | %s | %s | %s",
+             "Banana Slamma %s | frame %ld | %.1f FPS | %s | %s | %s | %s",
              DKC1_BUILD_COMMIT, s_host_frame, s_present_fps,
              s_paused ? "PAUSED" : "running",
              AspectName(Dkc1VideoGetAspect()),
              LayerName(Dkc1DebugLayerMask()), s_status);
   } else {
     snprintf(title, sizeof title,
-             "DKC1Recomp %s | frame %ld | %s | %s | %s | %s",
+             "Banana Slamma %s | frame %ld | %s | %s | %s | %s",
              DKC1_BUILD_COMMIT, s_host_frame,
              s_paused ? "PAUSED" : "running",
              AspectName(Dkc1VideoGetAspect()),
@@ -1074,7 +1098,7 @@ static bool InitVideo(void) {
   const int window_width = PresentationWidth() * s_graphics.window_scale;
   const int window_height = kDkc1VideoHeight * s_graphics.window_scale;
   s_window = SDL_CreateWindow(
-      "DKC1Recomp", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+      "Banana Slamma", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
       window_width, window_height,
       SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE
 #ifdef _WIN32
@@ -1669,6 +1693,32 @@ static uint32_t PollInput(void) {
   return result;
 }
 
+/* The default output's own rate, so SDL passes our samples through untouched.
+ * DKC1_AUDIO_DEVICE_RATE overrides it (32040 reproduces the old path where
+ * SDL did the conversion). */
+static int PreferredAudioDeviceRate(void) {
+  const char *forced = getenv("DKC1_AUDIO_DEVICE_RATE");
+  if (forced && *forced) {
+    const int rate = atoi(forced);
+    if (rate >= 8000 && rate <= 192000) return rate;
+  }
+  int rate = 48000;
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+  SDL_AudioSpec spec;
+  char *name = NULL;
+  if (SDL_GetDefaultAudioInfo(&name, &spec, 0) == 0 && spec.freq >= 22050 &&
+      spec.freq <= 192000)
+    rate = spec.freq;
+  SDL_free(name);
+#endif
+  return rate;
+}
+
+/* One emulated frame of natives, expressed in device frames. */
+static double AudioDeviceFramesPerBlock(void) {
+  return kAudioFramesPerBlock * (double)s_audio_device_rate / kAudioRate;
+}
+
 static bool InitAudio(void) {
   SDL_AudioSpec desired, obtained;
   const char *preroll = getenv("DKC1_AUDIO_PREROLL");
@@ -1678,7 +1728,7 @@ static bool InitAudio(void) {
       s_audio_preroll_blocks = (unsigned)parsed;
   }
   SDL_zero(desired);
-  desired.freq = kAudioRate;
+  desired.freq = PreferredAudioDeviceRate();
   desired.format = AUDIO_S16SYS;
   desired.channels = kAudioChannels;
   desired.samples = kAudioScratchFrames;
@@ -1688,9 +1738,10 @@ static bool InitAudio(void) {
     fprintf(stderr, "warning: audio unavailable: %s\n", SDL_GetError());
     return false;
   }
+  s_audio_device_rate = obtained.freq;
   s_audio_target_frames = obtained.samples / 2.0 +
-      s_audio_preroll_blocks * kAudioFramesPerBlock;
-  RtlSetAudioOutputRate(kAudioRate);
+      s_audio_preroll_blocks * AudioDeviceFramesPerBlock();
+  RtlSetAudioOutputRate(s_audio_device_rate);
   /* Do not start CoreAudio on an empty engine ring. The native producer needs
    * a few cartridge frames to reach its normal occupancy, after which the SDL
    * device receives a short host-side preroll. */
@@ -1707,8 +1758,12 @@ static bool InitAudio(void) {
   return true;
 }
 
+/* Gain of the start menu's scene audio (Dkc1TitleSceneAudioGain); 1 for
+ * the game. */
+static float s_scene_gain = 1.0f, s_scene_gain_applied = 1.0f;
+static bool s_scene_audio_live;
+
 static void ResetAudioTimeline(void) {
-  Dkc1AudioStretchReset(&s_audio_stretch);
   s_audio_fill_average = -1.0;
   s_audio_ratio = 1.0;
   if (!s_audio_device)
@@ -1762,7 +1817,21 @@ static void PumpAudio(void) {
   /* Keep the queued device fed at the selected host presentation cadence.
    * The release clock is exactly 60 Hz; the opted-in display-link path updates
    * this rate only from stable 50-75 Hz callback intervals. */
-  s_audio_accumulator += (double)kAudioRate / s_audio_pacing_fps;
+  /* Hold the device queue near its target. The correction is not a second
+   * resampling pass over finished audio: it only changes how many device
+   * frames this host frame asks the engine for, and the engine's single
+   * band-limited conversion absorbs it. Its own servo then keeps the native
+   * ring balanced, so both buffers stay put with one interpolation stage. */
+  const int audible = !s_fast_forward && !s_paused;
+  if (audible) {
+    s_audio_fill_average = Dkc1AudioFillAverage(
+        s_audio_fill_average, queued_frames, 0.02);
+    s_audio_ratio = s_audio_started ? Dkc1AudioRateRatio(
+        s_audio_fill_average, s_audio_target_frames, 0.005, 4.0) : 1.0;
+  }
+  s_audio_accumulator +=
+      (double)s_audio_device_rate / s_audio_pacing_fps *
+      (audible ? s_audio_ratio : 1.0);
   int frames = (int)s_audio_accumulator;
   s_audio_accumulator -= frames;
   if (frames <= 0)
@@ -1770,27 +1839,34 @@ static void PumpAudio(void) {
   if (frames > kAudioScratchFrames)
     frames = kAudioScratchFrames;
   RtlRenderAudio(s_audio_scratch, frames, kAudioChannels);
-  Dkc1Msu1Mix(s_msu1, s_audio_scratch, frames, kAudioChannels, kAudioRate);
+  Dkc1Msu1Mix(s_msu1, s_audio_scratch, frames, kAudioChannels,
+              s_audio_device_rate);
   if (!s_paused && !Dkc1ModMenuIsOpen())
-    Dkc1ModsMixAudio(s_audio_scratch, frames, kAudioChannels, kAudioRate);
+    Dkc1ModsMixAudio(s_audio_scratch, frames, kAudioChannels,
+                     s_audio_device_rate);
   /* Always consume the canonical audio, including muted assist frames. */
-  if (s_fast_forward || s_paused) return;
-  if (queued_frames >= kAudioMaximumQueuedFrames) {
+  if (!audible) return;
+  if (queued_frames >= (Uint32)(s_audio_device_rate / 4)) {
     s_audio_drops++;
     ResetAudioTimeline();
     return;
   }
-  s_audio_fill_average = Dkc1AudioFillAverage(
-      s_audio_fill_average, queued_frames, 0.02);
-  s_audio_ratio = s_audio_started ? Dkc1AudioRateRatio(
-      s_audio_fill_average, s_audio_target_frames, 0.005, 4.0) : 1.0;
-  frames = Dkc1AudioStretchProcess(&s_audio_stretch, s_audio_ratio,
-      s_audio_scratch, frames, s_audio_output, kAudioScratchFrames + 16);
   const Uint32 bytes = (Uint32)frames * kAudioChannels * sizeof(int16_t);
   int volume=s_graphics.audio_enabled ? s_graphics.volume : 0;
-  if (volume!=100) for (int i=0;i<frames*kAudioChannels;i++)
-    s_audio_output[i]=(int16_t)((int)s_audio_output[i]*volume/100);
-  if (SDL_QueueAudio(s_audio_device, s_audio_output, bytes) != 0) {
+  /* The start menu's scene fades its music out before it changes level;
+   * the gain moves linearly across the block, never in a step. */
+  const float gain_from = s_scene_gain_applied, gain_to = s_scene_gain;
+  s_scene_gain_applied = gain_to;
+  if (volume!=100 || gain_from!=1.0f || gain_to!=1.0f)
+    for (int f=0;f<frames;f++) {
+      const float g = (gain_from + (gain_to - gain_from) * (float)f / (float)frames) *
+                      (float)volume / 100.0f;
+      for (int c=0;c<kAudioChannels;c++) {
+        const int i = f * kAudioChannels + c;
+        s_audio_scratch[i]=(int16_t)((float)s_audio_scratch[i]*g);
+      }
+    }
+  if (SDL_QueueAudio(s_audio_device, s_audio_scratch, bytes) != 0) {
     s_audio_drops++;
     return;
   }
@@ -1802,7 +1878,7 @@ static void PumpAudio(void) {
     s_audio_internal_underflows = stats.output_underflows;
   }
   if (!s_audio_started &&
-      queued_frames >= s_audio_preroll_blocks * kAudioFramesPerBlock) {
+      queued_frames >= s_audio_preroll_blocks * AudioDeviceFramesPerBlock()) {
     SDL_PauseAudioDevice(s_audio_device, 0);
     s_audio_started = 1;
   }
@@ -2182,9 +2258,220 @@ static void SyncTextInput(void) {
   }
 }
 
+/* ---- Options pages of the overlay menu (Dkc1HostSettings) ---------------- */
+
+enum {
+  kSetDisplay, kSetUpscaler, kSetScreen, kSetAspect, kSetScale, kSetFullscreen,
+  kSetAudio, kSetVolume,
+  kSetKey0, kSetPad0 = kSetKey0 + 12, kSetResetControls = kSetPad0 + 12,
+  kSetPartner, kSetLauncher, kSetSlot, kSetWall,
+  kSetCount
+};
+static const char *const kBindingNames[12] = {
+    "Up", "Down", "Left", "Right", "A", "B", "X", "Y", "L", "R", "Start", "Select"};
+static Dkc1HostSetting s_setting_items[kSetCount];
+static char s_setting_labels[24][32];
+
+static void BuildSettingItems(void) {
+  const Dkc1HostSetting fixed[] = {
+      [kSetDisplay] = {kDkc1SettingGraphics, kDkc1SettingChoice, "Display",
+                       "Flat|CRT television|CRT-Lottes|CRT-Hyllian"},
+      [kSetUpscaler] = {kDkc1SettingGraphics, kDkc1SettingChoice, "Upscaler",
+                        "Nearest|Bilinear|Reconstruct|Sharp bilinear"},
+      [kSetScreen] = {kDkc1SettingGraphics, kDkc1SettingChoice, "Colors",
+                      "Raw|CRT|Composite|Trinitron"},
+      [kSetAspect] = {kDkc1SettingGraphics, kDkc1SettingChoice, "Aspect ratio", "4:3|16:9"},
+      [kSetScale] = {kDkc1SettingGraphics, kDkc1SettingRange, "Window scale", NULL, 1, 4, 1},
+      [kSetFullscreen] = {kDkc1SettingGraphics, kDkc1SettingChoice, "Full screen", "Off|On"},
+      [kSetAudio] = {kDkc1SettingAudio, kDkc1SettingChoice, "Sound", "Muted|On"},
+      [kSetVolume] = {kDkc1SettingAudio, kDkc1SettingRange, "Volume", NULL, 0, 100, 5},
+      [kSetResetControls] = {kDkc1SettingControls, kDkc1SettingAction,
+                             "Reset player 1 to defaults"},
+      [kSetPartner] = {kDkc1SettingGameplay, kDkc1SettingChoice,
+                       "Partner celebration", "Off|On"},
+      [kSetLauncher] = {kDkc1SettingGameplay, kDkc1SettingChoice,
+                        "Start menu at launch", "Off|On"},
+      [kSetSlot] = {kDkc1SettingGameplay, kDkc1SettingRange, "Save-state slot", NULL, 1, 5, 1},
+      [kSetWall] = {kDkc1SettingGameplay, kDkc1SettingChoice,
+                    "Wall extrapolation (restart)", "Off|Experimental"},
+  };
+  memcpy(s_setting_items, fixed, sizeof fixed);
+  for (int i = 0; i < 12; i++) {
+    snprintf(s_setting_labels[i], sizeof s_setting_labels[i], "Key: %s", kBindingNames[i]);
+    snprintf(s_setting_labels[12 + i], sizeof s_setting_labels[12 + i], "Pad: %s",
+             kBindingNames[i]);
+    s_setting_items[kSetKey0 + i] = (Dkc1HostSetting){
+        kDkc1SettingControls, kDkc1SettingKey, s_setting_labels[i]};
+    s_setting_items[kSetPad0 + i] = (Dkc1HostSetting){
+        kDkc1SettingControls, kDkc1SettingButton, s_setting_labels[12 + i]};
+  }
+}
+
+static int SettingGet(int i) {
+  const Dkc1GraphicsSettings *g = &s_graphics;
+  switch (i) {
+    case kSetDisplay: return g->display;
+    case kSetUpscaler: return g->upscaler;
+    case kSetScreen: return g->screen;
+    case kSetAspect: return g->aspect == 2;
+    case kSetScale: return g->window_scale;
+    case kSetFullscreen: return g->fullscreen;
+    case kSetAudio: return g->audio_enabled;
+    case kSetVolume: return g->volume;
+    case kSetPartner: return g->partner_celebration;
+    case kSetLauncher: return g->launcher;
+    case kSetSlot: return g->state_slot + 1;
+    case kSetWall: return g->aquatic_fixes;
+    default: break;
+  }
+  if (i >= kSetKey0 && i < kSetKey0 + 12) return s_controls.keys[0][i - kSetKey0];
+  if (i >= kSetPad0 && i < kSetPad0 + 12) return s_controls.pads[0][i - kSetPad0];
+  return 0;
+}
+
+static void SettingSet(int i, int v) {
+  if (i >= kSetKey0 && i < kSetPad0 + 12) {
+    if (i < kSetPad0) s_controls.keys[0][i - kSetKey0] = v;
+    else s_controls.pads[0][i - kSetPad0] = v;
+    Dkc1MacSaveControls(&s_controls);
+    return;
+  }
+  if (i == kSetResetControls) {
+    const int keys[12] = {SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT,
+        SDL_SCANCODE_RIGHT, SDL_SCANCODE_S, SDL_SCANCODE_Z, SDL_SCANCODE_A,
+        SDL_SCANCODE_X, SDL_SCANCODE_Q, SDL_SCANCODE_W, SDL_SCANCODE_RETURN,
+        SDL_SCANCODE_RSHIFT};
+    const int pads[12] = {12, 13, 14, 15, 2, 1, 4, 3, 10, 11, 7, 5};
+    memcpy(s_controls.keys[0], keys, sizeof keys);
+    memcpy(s_controls.pads[0], pads, sizeof pads);
+    Dkc1MacSaveControls(&s_controls);
+    Dkc1ModsNotify("Player 1 controls reset");
+    return;
+  }
+  Dkc1GraphicsSettings g = s_graphics;
+  switch (i) {
+    case kSetDisplay: g.display = v; break;
+    case kSetUpscaler: g.upscaler = v; break;
+    case kSetScreen: g.screen = v; break;
+    case kSetAspect: g.aspect = v ? 2 : 0; break;
+    case kSetScale: g.window_scale = v; break;
+    case kSetFullscreen: g.fullscreen = v; break;
+    case kSetAudio: g.audio_enabled = v; break;
+    case kSetVolume: g.volume = v; break;
+    case kSetPartner: g.partner_celebration = v; Dkc1SetPartnerCelebration(v != 0); break;
+    case kSetLauncher: g.launcher = v; break;
+    case kSetSlot: g.state_slot = v - 1; break;
+    case kSetWall: g.aquatic_fixes = v; break;
+    default: return;
+  }
+  Dkc1MacApplyGraphics(&g);
+}
+
+static void SettingDescribe(int i, char *out, size_t size) {
+  const int v = SettingGet(i);
+  if (i >= kSetKey0 && i < kSetKey0 + 12) {
+    const char *name = v > 0 ? SDL_GetScancodeName((SDL_Scancode)v) : "";
+    snprintf(out, size, "%s", name && *name ? name : "None");
+  } else if (DKC1_PAD_IS_BUTTON(v)) {
+    static const char *const names[] = {"A", "B", "X", "Y", "Back", "Guide",
+        "Start", "L3", "R3", "LB", "RB", "D-Up", "D-Down", "D-Left", "D-Right"};
+    const int code = DKC1_PAD_BUTTON_CODE(v);
+    if (code >= 0 && code < 15) snprintf(out, size, "%s", names[code]);
+    else snprintf(out, size, "Button %d", code);
+  } else if (DKC1_PAD_IS_AXIS(v)) {
+    static const char *const axes[] = {"Left X", "Left Y", "Right X", "Right Y", "LT", "RT"};
+    const int code = DKC1_PAD_AXIS_CODE(v);
+    snprintf(out, size, "%s%s", code < 6 ? axes[code] : "Axis",
+             code < 4 ? (DKC1_PAD_AXIS_POSITIVE(v) ? "+" : "-") : "");
+  } else {
+    snprintf(out, size, "None");
+  }
+}
+
+static const Dkc1HostSettings s_host_settings = {
+    s_setting_items, kSetCount, SettingGet, SettingSet, SettingDescribe};
+
+static void QuitFromMenu(void) { s_running = 0; }
+
+/* The start menu opens before the first frame, as the setting asks, unless
+ * DKC1_LAUNCHER says otherwise or a test or replay drives this run. */
+static int LauncherWanted(void) {
+  const char *env = getenv("DKC1_LAUNCHER");
+  if (env && *env) return env[0] != '0';
+  static const char *const automation[] = {
+      "DKC1_SAVESTATE_INPUT", "DKC1_SUPERZSNES_STATE", "DKC1_STARTUP_SCRIPT",
+      "SNESRECOMP_INPUT_PLAY", "DKC1_SMOKE_TEST_FRAMES", "DKC1_MODS_MENU",
+      "DKC1_MODS_CONSOLE", "DKC1_START_PAUSED", "DKC1_ASSIST_TEST_INPUT"};
+  for (size_t i = 0; i < sizeof automation / sizeof *automation; i++) {
+    const char *v = getenv(automation[i]);
+    if (v && *v) return 0;
+  }
+  return s_graphics.launcher;
+}
+
+/* The start menu's live scene plays its own music: while it is shown, its
+ * audio goes to the device as the game's would. While it loads hidden, many
+ * frames run in one tick: that is fast-forward for the engine's audio, and
+ * the device is paused with its queue cleared. Leaving fast-forward trims the
+ * engine's sample ring (filled to the top by the hidden frames, which kept
+ * about 230 ms of stale audio and a sharp servo for some 18 s) and fades in;
+ * the host timeline starts afresh too. */
+static void SceneAudio(bool live) {
+  bool was_live = s_scene_audio_live;
+  if (live && Dkc1TitleSceneTakeReshown()) {
+    /* A level entry fits in one tick, and loading the map snapshot clears
+     * the engine's fast-forward flag, so the hidden stretch is marked here,
+     * when the scene shows again: also when the old level ended and the new
+     * one came up within the same tick. */
+    RtlAudioSetFastForward(true);
+    ResetAudioTimeline();
+  }
+  s_scene_gain = live ? Dkc1TitleSceneAudioGain() : 1.0f;
+  if (live) {
+    RtlAudioSetFastForward(false);
+    PumpAudio();
+  } else if (was_live && s_audio_device) {
+    SDL_ClearQueuedAudio(s_audio_device);
+    SDL_PauseAudioDevice(s_audio_device, 1);
+  }
+  s_scene_audio_live = live;
+}
+
+/* Play or Quit while the scene is heard: end its music with a short fade
+ * instead of a cut. One more block of the scene's audio (the engine still
+ * holds it) is queued fading to zero, and the device plays out its queue
+ * before the scene is torn down; ResetAudioTimeline then finds it empty. */
+static void SceneAudioFadeOut(void) {
+  if (!s_scene_audio_live || !s_audio_device || !s_audio_started) return;
+  s_scene_audio_live = false;
+  s_scene_gain = 0.0f; /* PumpAudio ramps from the current gain to 0 */
+  const double saved_ratio = s_audio_ratio;
+  PumpAudio();
+  s_audio_ratio = saved_ratio;
+  const Uint32 deadline = SDL_GetTicks() + 300;
+  while (SDL_GetQueuedAudioSize(s_audio_device) > 0 &&
+         !SDL_TICKS_PASSED(SDL_GetTicks(), deadline))
+    SDL_Delay(2);
+  SDL_PauseAudioDevice(s_audio_device, 1);
+}
+
+/* The start menu's live scene ends before the player's game runs a frame. */
+static void StopTitleScene(void) {
+  if (!Dkc1TitleSceneActive()) return;
+  SceneAudioFadeOut();
+  s_scene_audio_live = false;
+  s_scene_gain = s_scene_gain_applied = 1.0f;
+  Dkc1TitleSceneStop();
+  Dkc1ModMenuSetLauncherLive(false);
+  Dkc1BeginDrawing(s_pixels, (size_t)s_width * 4);
+}
+
 static void OverlayMenuInput(int action) {
   Dkc1ModMenuInput(action);
-  if (!Dkc1ModMenuIsOpen()) OverlayMenuClosed();
+  if (!Dkc1ModMenuIsOpen()) {
+    StopTitleScene();
+    OverlayMenuClosed();
+  }
   SyncTextInput();
 }
 
@@ -2577,6 +2864,14 @@ static void PollEvents(void) {
         s_running = 0;
         break;
       case SDL_KEYDOWN:
+        if (Dkc1ModMenuIsCapturing()) {
+          /* A Controls row waits for its new binding; Esc cancels. */
+          if (event.key.repeat) break;
+          if (event.key.keysym.scancode == SDL_SCANCODE_ESCAPE) Dkc1ModMenuCapture(0);
+          else if (Dkc1ModMenuCaptureWantsKey())
+            Dkc1ModMenuCapture((int)event.key.keysym.scancode);
+          break;
+        }
         if (HandleConsoleKey(event.key.keysym.scancode, event.key.keysym.sym))
           break;
         if (!event.key.repeat)
@@ -2587,6 +2882,11 @@ static void PollEvents(void) {
         else if (Dkc1ModMenuWantsText()) Dkc1ModMenuText(event.text.text);
         break;
       case SDL_CONTROLLERBUTTONDOWN:
+        if (Dkc1ModMenuIsCapturing()) {
+          if (!Dkc1ModMenuCaptureWantsKey())
+            Dkc1ModMenuCapture(DKC1_PAD_BUTTON(event.cbutton.button));
+          break;
+        }
         if (Dkc1ModMenuIsOpen()) {
           switch (event.cbutton.button) {
             case SDL_CONTROLLER_BUTTON_DPAD_UP: OverlayMenuInput(kDkc1ModMenuUp); break;
@@ -2797,6 +3097,7 @@ int main(int argc, char **argv) {
 
   PrepareUserDirectory();
   Dkc1MacLoadGraphics(&s_graphics);
+  Dkc1SetPartnerCelebration(s_graphics.partner_celebration != 0);
   Dkc1DesktopColorFilterInit(&s_color_filter,s_graphics.screen);
   const char *aspect = getenv("DKC1_ASPECT");
   const char *widescreen = getenv("DKC1_WIDESCREEN");
@@ -2841,7 +3142,7 @@ int main(int argc, char **argv) {
   Dkc1VideoSetRom(rom, rom_size);
   RtlRegisterGame(Dkc1GameInfo());
   if (!SnesInit(rom, (int)rom_size)) {
-    ShowError("DKC1Recomp", "The runtime rejected the verified ROM.");
+    ShowError("Banana Slamma", "The runtime rejected the verified ROM.");
     free(rom);
     SDL_Quit();
     return 4;
@@ -2885,6 +3186,27 @@ int main(int argc, char **argv) {
     mods.key_scancode = ModKeyScancode;
     mods.rumble = ModRumble;
     mods.watch_files = true;
+    BuildSettingItems();
+    mods.settings = &s_host_settings;
+    mods.quit = QuitFromMenu;
+    /* The DK64 ROM for the menu textures: next to the DKC ROM, in the user
+     * folder or next to the executable. */
+    static char rom_dir[PATH_MAX], base_dir[1100];
+    snprintf(rom_dir, sizeof rom_dir, "%s", rom_path);
+    char *slash = strrchr(rom_dir, '/');
+#ifdef _WIN32
+    char *backslash = strrchr(rom_dir, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
+#endif
+    if (slash) *slash = 0;
+    else snprintf(rom_dir, sizeof rom_dir, ".");
+    char *exe_dir = SDL_GetBasePath();
+    snprintf(base_dir, sizeof base_dir, "%s", exe_dir ? exe_dir : ".");
+    SDL_free(exe_dir);
+    mods.dk64_dirs[0] = rom_dir;
+    mods.dk64_dirs[1] = user_dir;
+    mods.dk64_dirs[2] = base_dir;
+    mods.dk64_dir_count = 3;
     Dkc1ModsInit(&mods);
     Dkc1AchievementsInit(user_dir);
   }
@@ -2895,7 +3217,7 @@ int main(int argc, char **argv) {
 
   const char *snapshot = getenv("DKC1_SAVESTATE_INPUT");
   if (snapshot && *snapshot && !RtlLoadSnapshot(snapshot)) {
-    ShowError("DKC1Recomp", "Unable to load DKC1_SAVESTATE_INPUT.");
+    ShowError("Banana Slamma", "Unable to load DKC1_SAVESTATE_INPUT.");
     free(rom);
     SDL_Quit();
     return 20;
@@ -2905,7 +3227,7 @@ int main(int argc, char **argv) {
     char error[256];
     if ((snapshot && *snapshot) ||
         !Dkc1ImportSuperZsnesState(import, error, sizeof error)) {
-      ShowError("DKC1Recomp", error);
+      ShowError("Banana Slamma", error);
       free(rom);
       SDL_Quit();
       return 20;
@@ -2915,7 +3237,7 @@ int main(int argc, char **argv) {
   {
     char startup_error[256];
     if (!RunStartupScript(startup_error, sizeof startup_error)) {
-      ShowError("DKC1Recomp Playtest", startup_error);
+      ShowError("Banana Slamma Playtest", startup_error);
       free(rom);
       SDL_Quit();
       return 21;
@@ -2962,7 +3284,7 @@ int main(int argc, char **argv) {
   if (s_paused)
     Dkc1DrawPpuFrame();
   if (!InitVideo()) {
-    ShowError("DKC1Recomp", SDL_GetError());
+    ShowError("Banana Slamma", SDL_GetError());
     Cleanup(rom);
     return 3;
   }
@@ -2975,6 +3297,24 @@ int main(int argc, char **argv) {
 #endif
   InitAudio();
   OpenFirstController();
+  if (LauncherWanted()) {
+    Dkc1ModMenuOpenLauncher();
+    if (Dkc1ModMenuIsOpen() && s_audio_device) SDL_PauseAudioDevice(s_audio_device, 1);
+    /* The real game, hidden, as the backdrop (DKC1_TITLE_SCENE=0: none). */
+    const char *scene = getenv("DKC1_TITLE_SCENE");
+    if (Dkc1ModMenuIsOpen() && !(scene && scene[0] == '0'))
+      Dkc1TitleSceneStart((unsigned)time(NULL) ^ (unsigned)SDL_GetPerformanceCounter());
+    /* Tests: with DKC1_LAUNCHER=1 the DKC1_MODS_MENU keys drive the start
+     * menu itself, since no game frame runs while it is open. */
+    if (Dkc1ModMenuIsLauncher() && s_menu_test_frame == 1) {
+      RunMenuTestKeys();
+      s_menu_test_frame = 0;
+      if (!Dkc1ModMenuIsOpen()) {
+        StopTitleScene();
+        OverlayMenuClosed();
+      }
+    }
+  }
 
   char error[256];
   {
@@ -3090,14 +3430,44 @@ int main(int argc, char **argv) {
       break;
     if (Dkc1ModMenuIsOpen()) {
       /* The game waits while the overlay menu is open; keep presenting so
-       * the menu redraws. */
-      Dkc1ModsRedrawOverlay();
+       * the menu redraws. Under the start menu the title scene runs. */
+      const bool scene_live = Dkc1ModMenuIsLauncher() &&
+          Dkc1TitleSceneActive() && Dkc1TitleSceneStep(400);
+      if (scene_live) {
+        Dkc1DrawPpuFrame();
+        Dkc1ModMenuSetLauncherLive(true);
+        Dkc1ModsDrawOverlay();
+      } else {
+        Dkc1ModsRedrawOverlay();
+      }
+      SceneAudio(scene_live);
+      /* Tests: DKC1_MODS_MENU_FRAME counts loop ticks in the start menu. */
+      if (Dkc1ModMenuIsLauncher() && s_menu_test_frame > 1 &&
+          s_loop_tick + 1 == s_menu_test_frame) {
+        RunMenuTestKeys();
+        s_menu_test_frame = 0;
+        if (!Dkc1ModMenuIsOpen()) {
+          StopTitleScene();
+          OverlayMenuClosed();
+        }
+      }
       Dkc1AchievementsIdle();
       s_loop_tick++;
       CaptureTestFrame();
       Present();
-      SDL_Delay(16);
-      s_reanchor_pacer = 1;
+      if (scene_live) {
+        /* The shown scene keeps the game's own cadence: the next deadline
+         * is one frame after this one, as after a game frame. Re-anchoring
+         * every tick made the wait at the top of the loop start from now,
+         * so a tick lasted a frame plus the menu's work (17.7 ms measured):
+         * the scene ran some 6% slow and made less audio than the device
+         * played. */
+        if (!display_frame_sync)
+          FramePacerAdvance(&pacer, FramePacerNow(), 0);
+      } else {
+        SDL_Delay(16);
+        s_reanchor_pacer = 1;
+      }
       continue;
     }
     if (s_paused && !s_step_once) {
@@ -3183,7 +3553,7 @@ int main(int argc, char **argv) {
         snprintf(message, sizeof message, "Execution stopped at $%06x.",
                  (unsigned)Dkc1ResumePc());
       }
-      ShowError("DKC1Recomp stopped", message);
+      ShowError("Banana Slamma stopped", message);
       s_running = 0;
       break;
     }
@@ -3311,6 +3681,9 @@ int main(int argc, char **argv) {
     s_step_once = 0;
   }
 
+  /* Quit from the start menu: put the power-on state (and its SRAM) back
+   * before anything is saved. */
+  StopTitleScene();
   const char *final_state = getenv("DKC1_SAVESTATE_OUTPUT");
   if (final_state && *final_state && !RtlSaveSnapshot(final_state))
     fprintf(stderr, "final snapshot failed: %s\n", final_state);

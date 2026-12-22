@@ -92,6 +92,102 @@ fixed-clock deadline miss, which is the observable host-stall boundary. A
 single delayed frame remains within the normal device buffer and does not reset
 audio.
 
+## Output resampling and CPU cost (2026-12-21)
+
+The S-DSP is bit-exact against the reference (BRR decode and echo FIR exact;
+the Gaussian interpolator matches hardware once the reference's half-scale
+`>>11` artifact is accounted for). Fidelity is decided only by how its 32,040 Hz
+stream reaches the device. The SDL host previously converted it twice with
+linear interpolation (the engine's native-to-device step, then a host-side
+stretch for queue drift) before SDL converted it a third time to the
+hardware rate. Linear interpolation is a phase-dependent lowpass, so treble
+dulled and warbled as the servos moved the phase.
+
+Now there is one conversion:
+
+- `rtl_render_native` (`snesrecomp/runner/src/common_rtl.c`) uses a 32-tap
+  Kaiser-windowed sinc (beta 8, 256 phases blended linearly). It returns the
+  native sample exactly whenever the read position lands on one, and adds a
+  fixed 15-native (0.47 ms) delay. Decimating devices get a cutoff at 95% of
+  their Nyquist.
+- The SDL host opens the device at the default output's own rate
+  (`SDL_GetDefaultAudioInfo`), so SDL passes the samples through.
+  `DKC1_AUDIO_DEVICE_RATE=<8000-192000>` overrides it; 32040 reproduces the
+  old SDL-converted path for A/B.
+- The queue servo (`Dkc1AudioRateRatio`, +/-0.5%) no longer re-interpolates
+  finished audio. It scales how many device frames each host frame requests,
+  and the engine's servo keeps the native ring balanced.
+
+Measured on synthetic tones at the game's ratios (0.99835, 1.005 and
+32040/48000), signal-to-error goes from 13 dB to 89 dB at 8 kHz and from 7 dB to
+80 dB at 12 kHz. 89 dB is the 16-bit limit of the input. The headless
+`audio_fnv1a` changes with this (stock 3600 frames: `b005649b7834b1d2`, was
+`ed911b6c9068e366`). Frame, WRAM and VRAM hashes are unchanged. Linux and
+Windows headless produce the same audio hash. A forced pacing stall
+(`DKC1_PACING_TEST_STALL_FRAME=1000`, `_MS=120`) recovers with one counted
+starvation, no drops, no engine underflows and no discontinuity near the stall.
+
+CPU work removed in the same pass, all output-neutral (stock and widescreen
+frame/WRAM/VRAM/audio hashes identical before and after):
+
+- `SNESRECOMP_TRACE=0` release builds no longer run the trace-only reference
+  voice re-render, BRR re-decode and echo re-check
+  (`#if defined(SNESRECOMP_TRACE)` was true for a value of 0).
+- The interpreter's quiescent-loop detector prefilters its 64 saved states by
+  PC and memory epochs before the full comparison. It also skips two
+  poll-detection ROM fetches on the auto-quiescent path, where nothing reads
+  them.
+- `getenv` is no longer called per bus access or per frame: bridge
+  diagnostics, `DKC1_SPRITE_LIMITS`, `DKC1_WS_PROVENANCE`,
+  `DKC1_WS_FORCE_FALLBACK_FRAME`, `DKC1_WS_EDGE_MIRROR` and the widescreen
+  feature switches are read once. Hosts set them before the first frame.
+- The audio trace reads the wall clock every 1024 samples instead of every
+  sample.
+- The pacer's busy-wait tail is 0.75 ms on Linux and 1.0 ms on Windows
+  (macOS keeps 1.5 ms). Absolute `clock_nanosleep` wake lateness measured
+  p99.9 0.61 ms. The work-window wait no longer spins at all.
+
+Desktop host, 1200 frames from boot, offscreen with SDL's disk audio driver
+(Ryzen 5 5500U): emulation fell from 3081 ms to 2360 ms in total and steady
+gameplay from about 1.0 to 0.8 ms/frame. Whole-process CPU fell from 35.8% to
+30.5% of one core, at exactly 60.000 fps with no long intervals (9 before).
+Most of what remains is the interpreter running the SPC upload loops during
+loads (up to about 6 ms/frame) and software GL in offscreen mode.
+
+### PPU line renderer (2026-12-21)
+
+Output-neutral changes to the fast renderer (`snesrecomp/runner/src/snes/ppu.c`):
+
+- Line buffers are sized for a 1024-pixel margin per side (2304 entries), but
+  only `extraLeftRight + 16` pixels per side are cleared (`ClearBackdropSpan`).
+  Clearing the full buffer cost about 5 MB of writes per frame. Every reader is
+  bounded by `extraLeftRight`. A proof build (`-DPPU_CLEAR_SPAN_POISON_TEST`)
+  fills everything outside the span with maximum priority and still matched
+  every frame at 256, 342, 398, 512 and 640 pixels.
+- The compositor converts CGRAM to RGB through a per-line table. It is rebuilt
+  whenever CGRAM, the brightness table or the clip mask differ by value, so no
+  write path can leave it stale. The line splits into outside-world and
+  world spans, so the HUD-keep test only runs in the margins. An empty
+  window span still emits one pixel, as the old `do`/`while` did.
+- The 4bpp drawer checks the viewport once per 8-pixel tile; the allowed
+  region is one interval. It also skips `WsShadowTileDebug` for chunks
+  inside the native span, where that function returns the cartridge tile
+  without accounting.
+- The padded margin merge uses an unconditional maximum, so it vectorizes.
+- The audio resampler copies its native window once per call
+  (`dsp_peek_block`) instead of making 32 ring reads per output frame.
+
+Oracle: the default-off `DKC1_FRAME_HASH_LOG=<path>` headless option writes
+one FNV-1a hash of the framebuffer per frame. Every frame matched before and
+after: 40 levels from the map anchor with `play.dks` at 256, 342 and 398 for
+1500 frames each, plus the 3600-frame stock boot, 242 logs in total. The
+final WRAM/VRAM/audio hashes also matched, and the baseline repeated
+byte-identically. Windows (Wine) matched the Linux baseline on levels 22, 191,
+64 and 227. Timing on the widescreen 342 level route fell from 1.30 to
+1.0 ms/frame, and stock gameplay from about 0.79 to 0.65 ms/frame. The offscreen
+desktop smoke test barely moves (29.7% of a core), because Mesa's software
+presenter dominates there; on a real GPU that part runs on the GPU.
+
 ## Capturing evidence
 
 Set `DKC1_PACING_LOG` to write the cross-platform version-3 JSONL trace. On

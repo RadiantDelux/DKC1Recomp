@@ -366,6 +366,15 @@ int main(int argc, char **argv) {
   unsigned long long audio_rendered_frames = 0;
   uint64_t audio_fnv1a = UINT64_C(14695981039346656037);
   FILE *audio_pcm = NULL;
+  FILE *frame_hash_log = NULL;
+  const char *frame_hash_path = getenv("DKC1_FRAME_HASH_LOG");
+  if (frame_hash_path && *frame_hash_path) {
+    frame_hash_log = fopen(frame_hash_path, "w");
+    if (!frame_hash_log) {
+      fprintf(stderr, "unable to open DKC1_FRAME_HASH_LOG\n");
+      return 2;
+    }
+  }
   const char *audio_pcm_path = getenv("DKC1_AUDIO_PCM");
   if (audio_pcm_path && *audio_pcm_path) {
     audio_pcm = fopen(audio_pcm_path, "wb");
@@ -598,6 +607,19 @@ int main(int argc, char **argv) {
         free(rom);
         return 18;
       }
+    }
+
+    if (frame_hash_log) {
+      /* Default-off per-frame image oracle: one FNV-1a hash of the whole
+       * framebuffer per frame, so a renderer change can be proven
+       * byte-identical on every frame instead of only the last one. */
+      uint64_t hash = UINT64_C(14695981039346656037);
+      for (size_t i = 0; i < frame_bytes; i++) {
+        hash ^= pixels[i];
+        hash *= UINT64_C(1099511628211);
+      }
+      fprintf(frame_hash_log, "%ld %016llx\n", frame + 1,
+              (unsigned long long)hash);
     }
 
     uint16_t game_mode = ReadWram16(0x0032);
@@ -897,6 +919,7 @@ int main(int argc, char **argv) {
   }
   Dkc1DebugDumpClose();
   Dkc1ScriptFree();
+  if (frame_hash_log) fclose(frame_hash_log);
   printf("\nresult=completed frames=%ld\n", frames_executed);
   free(rom);
   Dkc1InputPlaybackFree(&input_playback);

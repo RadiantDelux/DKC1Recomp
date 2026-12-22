@@ -13,7 +13,8 @@ static const struct { const char *name; size_t offset; } kFields[]={
   FIELD(softness),FIELD(shading),FIELD(crt.preset),FIELD(crt.scanlines),FIELD(crt.sharpness),
   FIELD(crt.mask),FIELD(crt.mask_strength),FIELD(crt.glow),FIELD(crt.halation),FIELD(crt.curvature),
   FIELD(window_scale),FIELD(fullscreen),FIELD(aspect),FIELD(edge),FIELD(audio_enabled),
-  FIELD(volume),FIELD(state_slot),FIELD(aquatic_fixes)
+  FIELD(volume),FIELD(state_slot),FIELD(aquatic_fixes),
+  FIELD(launcher),FIELD(partner_celebration)
 };
 #undef FIELD
 void Dkc1MacSaveGraphics(const Dkc1GraphicsSettings *s) {

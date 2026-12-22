@@ -11,6 +11,7 @@ typedef struct Dkc1GraphicsSettings {
   int window_scale, fullscreen, aspect, edge;
   int audio_enabled, volume, state_slot;
   int aquatic_fixes;
+  int launcher, partner_celebration; /* start menu at launch, partner poses */
 } Dkc1GraphicsSettings;
 void Dkc1GraphicsDefault(Dkc1GraphicsSettings *s);
 void Dkc1GraphicsClamp(Dkc1GraphicsSettings *s);
