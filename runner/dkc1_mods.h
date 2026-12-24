@@ -163,6 +163,9 @@ void Dkc1ModsMixAudio(int16_t *samples, int frames, int channels, int rate);
 void Dkc1ModsSetKeyboard(const uint8_t *state, int count);
 /* L2 and R2 of any connected controller, once per frame. */
 void Dkc1ModsSetTriggers(bool left, bool right);
+/* How messages (notifications, chat, mods' notify) show: 0 normal boxes
+ * across the top, 1 compact small text at the bottom-left, 2 hidden. */
+void Dkc1ModsSetMessageStyle(int style);
 bool Dkc1ModConsoleIsOpen(void);
 void Dkc1ModConsoleOpen(void);
 void Dkc1ModConsoleClose(void);
@@ -213,6 +216,7 @@ static inline void Dkc1ModsMixAudio(int16_t *s, int f, int c, int r) {
 }
 static inline void Dkc1ModsSetKeyboard(const uint8_t *s, int c) { (void)s; (void)c; }
 static inline void Dkc1ModsSetTriggers(bool l, bool r) { (void)l; (void)r; }
+static inline void Dkc1ModsSetMessageStyle(int s) { (void)s; }
 static inline bool Dkc1ModConsoleIsOpen(void) { return false; }
 static inline void Dkc1ModConsoleOpen(void) {}
 static inline void Dkc1ModConsoleClose(void) {}

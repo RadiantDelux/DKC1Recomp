@@ -53,8 +53,10 @@ static const Field fields[]={
   * is always black bars, so it is not offered. */
  F(aspect,"Aspect ratio","4:3|-|16:9",0,2,3),
  F(audio_enabled,"Audio","Muted|Enabled",0,1,3),F(volume,"Volume",NULL,0,100,3),
+ F(music_volume,"Music volume",NULL,0,100,3),F(sfx_volume,"Effects volume",NULL,0,100,3),
  F(state_slot,"Save-state slot","Slot 1|Slot 2|Slot 3|Slot 4|Slot 5",0,4,3),F(aquatic_fixes,"Wall extrapolation (restart)","Off|Experimental opt-in",0,1,3),
  F(launcher,"Start menu at launch","Off|On",0,1,3),F(partner_celebration,"Partner celebration","Off|On",0,1,3),
+ F(messages,"On-screen messages","Normal|Compact|Off",0,2,3),
  F(graphics_api,"Graphics API (restart)","Auto|OpenGL 3.3|Direct3D 11|Direct3D 12|Direct3D 9|OpenGL 2.1|-|-|Software",0,8,3)
 };
 #undef F

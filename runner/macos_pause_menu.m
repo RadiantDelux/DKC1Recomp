@@ -14,7 +14,7 @@ static const struct { const char *name; size_t offset; } kFields[]={
   FIELD(crt.mask),FIELD(crt.mask_strength),FIELD(crt.glow),FIELD(crt.halation),FIELD(crt.curvature),
   FIELD(window_scale),FIELD(fullscreen),FIELD(aspect),FIELD(edge),FIELD(audio_enabled),
   FIELD(volume),FIELD(state_slot),FIELD(aquatic_fixes),
-  FIELD(launcher),FIELD(partner_celebration),FIELD(graphics_api)
+  FIELD(launcher),FIELD(partner_celebration),FIELD(graphics_api),FIELD(music_volume),FIELD(sfx_volume),FIELD(messages)
 };
 #undef FIELD
 void Dkc1MacSaveGraphics(const Dkc1GraphicsSettings *s) {
@@ -211,6 +211,8 @@ int Dkc1MacPauseMenuIsOpen(void) { return s_open; }
   [self heading:@"Audio" view:view y:&y];
   [self option:@"audio_enabled" title:@"Audio" labels:@[@"Muted",@"Enabled"] view:view y:&y max:0];
   [self option:@"volume" title:@"Volume" labels:nil view:view y:&y max:100];
+  [self option:@"music_volume" title:@"Music volume" labels:nil view:view y:&y max:100];
+  [self option:@"sfx_volume" title:@"Effects volume" labels:nil view:view y:&y max:100];
   [self button:@"Choose Replacement Music…" tag:kDkc1MacMenuChooseMusicPack view:view y:&y];
   [self button:@"Disable Replacement Music" tag:kDkc1MacMenuDisableMusicPack view:view y:&y];
   [self button:@"Restore Graphics and Audio Defaults" tag:1000 view:view y:&y];[self finish:view y:y];
@@ -224,6 +226,7 @@ int Dkc1MacPauseMenuIsOpen(void) { return s_open; }
   assistToggle=assist;
   assist.frame=NSMakeRect(12,y,400,26);assist.tag=1001;assist.state=controls->assist_enabled;[view addSubview:assist];y+=40;
   [self text:@"Default bindings: hold Backspace to rewind or Tab for 3× fast-forward. Gamepads use the left and right triggers. Sound is muted during either action." view:view y:&y height:66];
+  [self option:@"messages" title:@"On-screen messages" labels:@[@"Normal",@"Compact",@"Off"] view:view y:&y max:0];
   [self option:@"state_slot" title:@"Save slot" labels:@[@"Slot 1 (Quick Save)",@"Slot 2",@"Slot 3",@"Slot 4",@"Slot 5"] view:view y:&y max:0];
   [self button:@"Save Selected Slot" tag:kDkc1MacMenuQuickSave view:view y:&y];
   [self button:@"Load Selected Slot" tag:kDkc1MacMenuQuickLoad view:view y:&y];

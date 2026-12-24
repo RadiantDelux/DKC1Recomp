@@ -62,11 +62,16 @@ Header (optional, in the first lines of `main.lua`):
 -- author: Your name
 -- version: 1.0
 -- incompatible: physics
+-- online: game mode
 ```
 
 `incompatible` is a list of tags separated by commas or spaces. Two mods
 sharing a tag cannot be enabled together: the menu warns and does not
 enable the second one.
+
+`online: game mode` marks a mod that is a game mode for online play (DKC
+Golden Banana is one). The Online page lists those mods under **Game
+mode**; see "Game modes" in the `net` section.
 
 ## Safety and errors
 
@@ -298,6 +303,20 @@ the game. Then, besides the ghosts:
 - RetroAchievements waits while the shared world changes memory, as it
   does for mods.
 
+**Game modes.** The Online page's *Game mode* row (Left/Right) picks
+*Free play* or one of the mods whose header has `-- online: game mode`.
+Hosting with a game mode turns that mod on for the host and turns the
+shared world off (a game mode runs its own rules). Every player who joins
+gets a hidden chat line `#mode:<id>` from the host (it is not shown, does
+not reach `HOOK_NET_CHAT` and is only taken from the host, player 1); the
+mod with that id is turned on if the player has it, and a message says so,
+or says that the player does not have it. Nothing is downloaded: each
+player needs the mod in their own mods folder, so art a mod cannot share
+(for example DKC Golden Banana's `golden_banana.png`) stays out of the
+download and the mod falls back to its own drawing. The choice is kept in
+`online.cfg` as `mode=`. `net.mode()` returns the id of the game mode of
+the current game, or `nil` for free play or offline.
+
 How a used-up object is detected: `$192B+record` holds the actor slot of
 a placed object, or 0 when it may spawn. Scrolling an object away clears
 it (BD:F570), so it comes back; defeating or taking it frees the actor
@@ -311,6 +330,7 @@ reload) is ignored, as is the first half second in a room.
 | `net.join(address)` | Joins `address` or `address:port` (a name or an IPv4 address) |
 | `net.leave()` | Leaves (the host leaving ends the game for everyone) |
 | `net.say(text)` | Sends a chat message (95 characters) to everyone; `false` if offline |
+| `net.mode()` | The id of the current online game mode (see "Game modes"), or `nil` |
 | `net.status()` | `"off"`, `"hosting"`, `"connecting"` or `"connected"` |
 | `net.id()` | Your player number (1-16), or `nil` |
 | `net.name()` / `net.set_name(name)` | Your name (15 printable ASCII characters), sent when you host or join |
@@ -472,7 +492,7 @@ the mod loads, the function gets the saved value once.
 | Function or variable | Does |
 |---|---|
 | `print(...)`, `log(...)` | Write to the terminal and the console, tagged with the mod id |
-| `notify(text)` | Shows an on-screen notice for a few seconds |
+| `notify(text)` | Shows an on-screen notice for a few seconds. Options > Gameplay > "On-screen messages" shows notices as boxes at the top (Normal), in small text at the bottom-left (Compact) or not at all (Off) |
 | `require("module")` | Loads `module.lua` from the mod folder; `a.b` looks for `a/b.lua` |
 | `run(fn, ...)` / `wait(frames)` | Tasks: `run` starts a coroutine and `wait` sleeps it for that many game frames |
 | `hook_chat_command(name, help, fn(args))` | Console command `/name`; `fn` gets the rest of the line. Returning `false` shows the help |

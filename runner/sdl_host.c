@@ -37,6 +37,8 @@
 #include "common_rtl.h"
 #include "audio_trace.h"
 #include "snes/snes.h"
+#include "snes/apu.h"
+#include "snes/dsp.h"
 
 #include <SDL.h>
 #ifdef _WIN32
@@ -2445,6 +2447,25 @@ void Dkc1MacAssistEnabled(int enabled) {
   s_host_actions=s_previous_host_actions=0;
 }
 
+/* Music and effect volumes. DKC's sound driver sets ARAM $01A0+v while a
+ * sound effect holds voice v (CODE_1173 sets it, CODE_0A69 clears it when
+ * the effect's channel 8+v ends; reference SPC700_Engine_DKC1.asm), so the
+ * DSP scales each voice by the volume of what it is playing at that
+ * sample. Both at 100 leave the DSP untouched. MSU-1 music follows the
+ * music volume. */
+enum { kDkcSfxVoiceFlags = 0x01A0 };
+static void ApplyVoiceVolumes(void) {
+  const int music = s_graphics.music_volume, sfx = s_graphics.sfx_volume;
+  if (g_snes && g_snes->apu && g_snes->apu->dsp) {
+    if (music >= 100 && sfx >= 100)
+      dsp_setVoiceClassGain(g_snes->apu->dsp, -1, 256, 256);
+    else
+      dsp_setVoiceClassGain(g_snes->apu->dsp, kDkcSfxVoiceFlags,
+                            music * 256 / 100, sfx * 256 / 100);
+  }
+  Dkc1Msu1SetVolume(s_msu1, music / 100.0);
+}
+
 void Dkc1MacApplyGraphics(Dkc1GraphicsSettings *settings) {
   Dkc1GraphicsSettings next=*settings; Dkc1GraphicsClamp(&next);
   if (!s_gl_presenter && !s_metal_presenter_active && (next.display || next.upscaler==kDkc1UpscalerReconstruct)) {
@@ -2465,6 +2486,8 @@ void Dkc1MacApplyGraphics(Dkc1GraphicsSettings *settings) {
   s_graphics.aspect=HostAspect();
   s_graphics.fullscreen=s_fullscreen;
   if (audio_change) ResetAudioTimeline();
+  ApplyVoiceVolumes();
+  Dkc1ModsSetMessageStyle(s_graphics.messages);
   Dkc1MacSaveGraphics(&s_graphics);
   Dkc1MacMetalPresenterSetGraphics(&s_graphics);
   if (s_texture) SDL_SetTextureScaleMode(s_texture,next.upscaler==kDkc1UpscalerNearest ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
@@ -2522,9 +2545,9 @@ static void SyncTextInput(void) {
 
 enum {
   kSetDisplay, kSetUpscaler, kSetScreen, kSetAspect, kSetScale, kSetFullscreen,
-  kSetApi, kSetAudio, kSetVolume,
+  kSetApi, kSetAudio, kSetVolume, kSetMusic, kSetSfx,
   kSetKey0, kSetPad0 = kSetKey0 + 12, kSetResetControls = kSetPad0 + 12,
-  kSetPartner, kSetLauncher, kSetSlot, kSetWall,
+  kSetPartner, kSetMessages, kSetLauncher, kSetSlot, kSetWall,
   kSetCount
 };
 static const char *const kBindingNames[12] = {
@@ -2548,10 +2571,14 @@ static void BuildSettingItems(void) {
       [kSetFullscreen] = {kDkc1SettingGraphics, kDkc1SettingChoice, "Full screen", "Off|On"},
       [kSetAudio] = {kDkc1SettingAudio, kDkc1SettingChoice, "Sound", "Muted|On"},
       [kSetVolume] = {kDkc1SettingAudio, kDkc1SettingRange, "Volume", NULL, 0, 100, 5},
+      [kSetMusic] = {kDkc1SettingAudio, kDkc1SettingRange, "Music volume", NULL, 0, 100, 5},
+      [kSetSfx] = {kDkc1SettingAudio, kDkc1SettingRange, "Effects volume", NULL, 0, 100, 5},
       [kSetResetControls] = {kDkc1SettingControls, kDkc1SettingAction,
                              "Reset player 1 to defaults"},
       [kSetPartner] = {kDkc1SettingGameplay, kDkc1SettingChoice,
                        "Partner celebration", "Off|On"},
+      [kSetMessages] = {kDkc1SettingGameplay, kDkc1SettingChoice,
+                        "On-screen messages", "Normal|Compact|Off"},
       [kSetLauncher] = {kDkc1SettingGameplay, kDkc1SettingChoice,
                         "Start menu at launch", "Off|On"},
       [kSetSlot] = {kDkc1SettingGameplay, kDkc1SettingRange, "Save-state slot", NULL, 1, 5, 1},
@@ -2596,7 +2623,10 @@ static int SettingGet(int i) {
       return 0;
     case kSetAudio: return g->audio_enabled;
     case kSetVolume: return g->volume;
+    case kSetMusic: return g->music_volume;
+    case kSetSfx: return g->sfx_volume;
     case kSetPartner: return g->partner_celebration;
+    case kSetMessages: return g->messages;
     case kSetLauncher: return g->launcher;
     case kSetSlot: return g->state_slot + 1;
     case kSetWall: return g->aquatic_fixes;
@@ -2646,7 +2676,10 @@ static void SettingSet(int i, int v) {
       break;
     case kSetAudio: g.audio_enabled = v; break;
     case kSetVolume: g.volume = v; break;
+    case kSetMusic: g.music_volume = v; break;
+    case kSetSfx: g.sfx_volume = v; break;
     case kSetPartner: g.partner_celebration = v; Dkc1SetPartnerCelebration(v != 0); break;
+    case kSetMessages: g.messages = v; break;
     case kSetLauncher: g.launcher = v; break;
     case kSetSlot: g.state_slot = v - 1; break;
     case kSetWall: g.aquatic_fixes = v; break;
@@ -3389,6 +3422,7 @@ int main(int argc, char **argv) {
   PrepareUserDirectory();
   Dkc1MacLoadGraphics(&s_graphics);
   Dkc1SetPartnerCelebration(s_graphics.partner_celebration != 0);
+  Dkc1ModsSetMessageStyle(s_graphics.messages);
   Dkc1DesktopColorFilterInit(&s_color_filter,s_graphics.screen);
   const char *aspect = getenv("DKC1_ASPECT");
   const char *widescreen = getenv("DKC1_WIDESCREEN");
@@ -3447,6 +3481,7 @@ int main(int argc, char **argv) {
   }
 
   SavePowerOnState();
+  ApplyVoiceVolumes();
 
   {
     /* Lua mods: <user dir>/mods first, then the examples bundled next to

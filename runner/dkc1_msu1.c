@@ -67,6 +67,7 @@ struct Dkc1Msu1 {
   int16_t current_sample[2];
   int16_t next_sample[2];
   double gain;
+  double volume; /* the music volume setting, 0..1 */
   bool loop;
   bool playing;
   bool music_state_valid;
@@ -255,6 +256,7 @@ Dkc1Msu1 *Dkc1Msu1Open(const char *directory, char *error,
     return NULL;
   }
   player->gain = 1.0;
+  player->volume = 1.0;
   const char *gain = getenv("DKC1_MSU1_GAIN");
   if (gain && *gain) {
     char *end = NULL;
@@ -316,6 +318,10 @@ void Dkc1Msu1ObserveMusicState(Dkc1Msu1 *player, uint16_t requested_theme,
   player->music_state_valid = true;
 }
 
+void Dkc1Msu1SetVolume(Dkc1Msu1 *player, double volume) {
+  if (player) player->volume = volume < 0.0 ? 0.0 : volume > 1.0 ? 1.0 : volume;
+}
+
 void Dkc1Msu1Reset(Dkc1Msu1 *player) {
   if (player) {
     CloseTrack(player);
@@ -345,7 +351,7 @@ void Dkc1Msu1Mix(Dkc1Msu1 *player, int16_t *samples, int frames,
                (output_rate - (int)player->phase) +
            (int64_t)player->next_sample[channel] * player->phase) /
           output_rate;
-      const int external = (int)(interpolated * player->gain);
+      const int external = (int)(interpolated * player->gain * player->volume);
       const int index = frame * channels + channel;
       samples[index] = Saturate16((int)samples[index] + external);
     }

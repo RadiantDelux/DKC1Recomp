@@ -23,6 +23,8 @@ int Dkc1Msu1ApplySpcMusicMute(uint8_t *rom, size_t rom_size,
 void Dkc1Msu1ObserveMusicState(Dkc1Msu1 *player, uint16_t requested_theme,
                                uint16_t start_state);
 void Dkc1Msu1Reset(Dkc1Msu1 *player);
+/* The music volume setting, 0..1, on top of DKC1_MSU1_GAIN. */
+void Dkc1Msu1SetVolume(Dkc1Msu1 *player, double volume);
 
 /* Mixes 44.1-kHz signed stereo MSU PCM into the stock SPC output. */
 void Dkc1Msu1Mix(Dkc1Msu1 *player, int16_t *samples, int frames,

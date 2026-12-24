@@ -32,7 +32,9 @@ their cast-stage routine from the end credits in a random level with the
 enemies removed, with the level's music. Play starts the
 game from power-on, and the scene never touches your saves. Options covers graphics, audio,
 control remapping and gameplay settings, and the same pages are in the
-in-game menu. "Start menu at launch" under Gameplay turns it off. If you
+in-game menu. Audio has separate "Music volume" and "Effects volume"
+sliders (see [music and effect volumes](docs/AUDIO_VOLUMES.md)), and Gameplay
+has "On-screen messages" (Normal, Compact or Off) for notices and chat. "Start menu at launch" under Gameplay turns it off. If you
 place your own Donkey Kong 64 (USA) ROM next to the DKC ROM, the menus use its
 wood textures, and its dancing menu font for the title and headings; without
 it they use a free look-alike set (a 16-bit font drawn from Freckle Face and

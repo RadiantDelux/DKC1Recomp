@@ -20,6 +20,8 @@ typedef struct Dkc1GraphicsSettings {
   int aquatic_fixes;
   int launcher, partner_celebration; /* start menu at launch, partner poses */
   int graphics_api;                  /* kDkc1Api* */
+  int music_volume, sfx_volume;      /* 0..100, applied on top of volume */
+  int messages;                      /* 0 normal, 1 compact, 2 hidden */
 } Dkc1GraphicsSettings;
 void Dkc1GraphicsDefault(Dkc1GraphicsSettings *s);
 void Dkc1GraphicsClamp(Dkc1GraphicsSettings *s);

@@ -203,6 +203,7 @@ typedef struct Mod {
   bool storage_loaded;
   bool classic_font;       /* hud.font("classic"): the old 6x10 font */
   char incompatible[128];
+  bool game_mode;          /* "-- online: game mode": offered on the Online page */
   long long stamp;          /* newest file time in the mod, for auto reload */
   int tick_ref;            /* run()/wait() scheduler from the prelude */
   float game_volume;       /* requested game sound level, 0..1 */
@@ -670,6 +671,10 @@ static void ReadHeader(Mod *m) {
       CopyString(m->incompatible, sizeof m->incompatible, clean);
     else if (strcmp(p, "version") == 0)
       CopyString(m->version, sizeof m->version, clean);
+    else if (strcmp(p, "online") == 0) {
+      for (char *k = clean; *k; k++) *k = (char)tolower((unsigned char)*k);
+      m->game_mode = strstr(clean, "game mode") != NULL;
+    }
   }
   fclose(f);
 }
@@ -2298,6 +2303,38 @@ static void NetLocalState(Dkc1NetPlayerState *st) {
   }
 }
 
+/* Online game modes: a mod whose header says "-- online: game mode" can be
+ * picked on the Online page. The host announces it with this hidden chat
+ * line (again to everyone who joins later); each player's game turns that
+ * mod on if it has it. The line reaches neither the chat nor the mods. */
+static const char kModeLine[] = "#mode:";
+static char s_net_game_mode[64]; /* mod id of this session's mode, "" free play */
+static void ToggleMod(Mod *m);
+
+static void NetAnnounceMode(void) {
+  if (Dkc1NetGetMode() != kDkc1NetHosting) return;
+  char line[96];
+  snprintf(line, sizeof line, "%s%s", kModeLine, s_net_game_mode);
+  Dkc1NetSay(line);
+}
+
+/* A mode line from the host: use that mod, or say we do not have it. */
+static void NetReceiveMode(const char *id) {
+  char note[200];
+  CopyString(s_net_game_mode, sizeof s_net_game_mode, id);
+  if (!id[0]) return;
+  Mod *m = FindMod(id);
+  if (!m || !m->game_mode) {
+    snprintf(note, sizeof note, "The host plays '%s'; you do not have that mod", id);
+    Dkc1ModsNotify(note);
+    return;
+  }
+  if (!m->enabled) ToggleMod(m);
+  snprintf(note, sizeof note, m->enabled ? "Game mode: %s" : "Could not start %s",
+           m->name);
+  Dkc1ModsNotify(note);
+}
+
 typedef struct NetCall { int id; const char *name, *text; } NetCall;
 static int PushNetCall(lua_State *L, const void *ctx) {
   const NetCall *c = ctx;
@@ -2317,6 +2354,7 @@ static void NetEvents(void) {
     case kDkc1NetEventJoin:
       snprintf(note, sizeof note, "%s joined", e.name);
       Dkc1ModsNotify(note);
+      if (s_net_game_mode[0]) NetAnnounceMode();
       Fire(kHookNetJoin, PushNetCall, &call);
       break;
     case kDkc1NetEventLeave:
@@ -2325,6 +2363,11 @@ static void NetEvents(void) {
       Fire(kHookNetLeave, PushNetCall, &call);
       break;
     case kDkc1NetEventChat:
+      if (!strncmp(e.text, kModeLine, sizeof kModeLine - 1)) {
+        if (e.player == 0 && Dkc1NetGetMode() != kDkc1NetHosting)
+          NetReceiveMode(e.text + sizeof kModeLine - 1);
+        break;
+      }
       snprintf(note, sizeof note, "%s: %s", e.name, e.text);
       Dkc1ModsNotify(note);
       fprintf(stderr, "[net] %s\n", note);
@@ -2336,6 +2379,7 @@ static void NetEvents(void) {
       fprintf(stderr, "[net] %s\n", note);
       break;
     case kDkc1NetEventClosed:
+      s_net_game_mode[0] = 0;
       snprintf(note, sizeof note, "Online: %s", e.text);
       Dkc1ModsNotify(note);
       fprintf(stderr, "[net] %s\n", note);
@@ -2555,6 +2599,13 @@ static int L_NetSkin(lua_State *L) {
   }
   return 0;
 }
+/* net.mode(): the id of this session's game mode mod, nil in free play or
+ * offline. */
+static int L_NetMode(lua_State *L) {
+  if (Dkc1NetGetMode() == kDkc1NetOff || !s_net_game_mode[0]) lua_pushnil(L);
+  else lua_pushstring(L, s_net_game_mode);
+  return 1;
+}
 static int L_NetPlayers(lua_State *L) {
   lua_newtable(L);
   int n = 0;
@@ -2675,7 +2726,7 @@ static void RegisterApi(lua_State *L) {
     {"host", L_NetHost},     {"join", L_NetJoin},       {"leave", L_NetLeave},
     {"say", L_NetSay},       {"status", L_NetStatus},   {"id", L_NetId},
     {"name", L_NetName},     {"set_name", L_NetSetName}, {"players", L_NetPlayers},
-    {"skin", L_NetSkin},
+    {"skin", L_NetSkin},     {"mode", L_NetMode},
     {NULL, NULL}};
   SetFuncs(L, "net", kNet);
 
@@ -2973,8 +3024,8 @@ static void RaInput(int action, int *cur) {
 
 /* Online page ------------------------------------------------------------- */
 
-enum { kOnlineName, kOnlineAddress, kOnlinePort, kOnlineShared, kOnlineHost,
-       kOnlineJoin, kOnlineOffItems };
+enum { kOnlineName, kOnlineAddress, kOnlinePort, kOnlineMode, kOnlineShared,
+       kOnlineHost, kOnlineJoin, kOnlineOffItems };
 enum { kOnlineSharedOn, kOnlineChat, kOnlineLeave, kOnlineOnItems };
 struct OnlineState {
   int field; /* item being typed into, -1 none */
@@ -2983,9 +3034,35 @@ struct OnlineState {
   char port[8];
   char chat[kDkc1NetChatMax + 1];
   char message[96];
+  char mode[64]; /* game mode to host with: a mod id, "" free play */
   bool loaded;
 };
 static struct OnlineState s_online = {.field = -1};
+
+static void OnlineSave(void);
+
+/* The game-mode mods, in list order; the mode chosen for hosting when it
+ * is one of them, else NULL (free play). */
+static Mod *OnlineModeMod(void) {
+  Mod *m = s_online.mode[0] ? FindMod(s_online.mode) : NULL;
+  return m && m->game_mode ? m : NULL;
+}
+static void OnlineStepMode(int step) {
+  const Mod *now = OnlineModeMod();
+  int at = -1, count = 0, ids[kMaxMods];
+  for (int i = 0; i < s_mod_count; i++) {
+    if (!s_mods[i].game_mode) continue;
+    if (&s_mods[i] == now) at = count;
+    ids[count++] = i;
+  }
+  /* Positions: -1 free play, then each mode. */
+  int next = at + step;
+  if (next < -1) next = count - 1;
+  if (next >= count) next = -1;
+  if (next < 0) s_online.mode[0] = 0;
+  else CopyString(s_online.mode, sizeof s_online.mode, s_mods[ids[next]].id);
+  OnlineSave();
+}
 
 static void OnlineSetPort(int port) {
   snprintf(s_online.port, sizeof s_online.port, "%d", port);
@@ -3001,8 +3078,8 @@ static void OnlineSave(void) {
   OnlineConfigPath(path, sizeof path);
   FILE *f = fopen(path, "w");
   if (!f) return;
-  fprintf(f, "name=%s\naddress=%s\nport=%s\nshared=%d\n", s_net_name,
-          s_online.address, s_online.port, Dkc1NetShared() ? 1 : 0);
+  fprintf(f, "name=%s\naddress=%s\nport=%s\nshared=%d\nmode=%s\n", s_net_name,
+          s_online.address, s_online.port, Dkc1NetShared() ? 1 : 0, s_online.mode);
   fclose(f);
 }
 
@@ -3023,6 +3100,7 @@ static void OnlineLoad(void) {
     if (!strcmp(line, "name") && *eq) CopyString(s_net_name, sizeof s_net_name, eq);
     else if (!strcmp(line, "address")) CopyString(s_online.address, sizeof s_online.address, eq);
     else if (!strcmp(line, "port") && *eq) CopyString(s_online.port, sizeof s_online.port, eq);
+    else if (!strcmp(line, "mode")) CopyString(s_online.mode, sizeof s_online.mode, eq);
     else if (!strcmp(line, "shared")) Dkc1NetSetShared(atoi(eq) != 0);
   }
   fclose(f);
@@ -3112,6 +3190,12 @@ static void OnlineInput(int action, int *cur) {
   if (*cur >= count) *cur = 0;
   if (action == kDkc1ModMenuUp) *cur = (*cur + count - 1) % count;
   if (action == kDkc1ModMenuDown) *cur = (*cur + 1) % count;
+  if (!active && *cur == kOnlineMode &&
+      (action == kDkc1ModMenuLeft || action == kDkc1ModMenuRight ||
+       action == kDkc1ModMenuAccept)) {
+    OnlineStepMode(action == kDkc1ModMenuLeft ? -1 : 1);
+    return;
+  }
   if (action != kDkc1ModMenuAccept) return;
   char error[96] = "";
   s_online.message[0] = 0;
@@ -3127,6 +3211,7 @@ static void OnlineInput(int action, int *cur) {
       s_online.field = kOnlineChat;
     } else if (*cur == kOnlineLeave) {
       Dkc1NetLeave();
+      s_net_game_mode[0] = 0;
       Dkc1ModsNotify("Left the online game");
       *cur = 0;
     }
@@ -3139,10 +3224,16 @@ static void OnlineInput(int action, int *cur) {
     OnlineSave();
   } else if (*cur == kOnlineHost) {
     const int port = atoi(s_online.port);
+    Mod *game = OnlineModeMod();
+    /* A game mode runs its own rules: no shared world under it. */
+    if (game && Dkc1NetShared()) Dkc1NetSetShared(false);
     if (Dkc1NetHost(port, s_net_name, error, sizeof error)) {
-      char note[96];
-      snprintf(note, sizeof note, "Hosting on UDP port %d%s", port,
-               Dkc1NetShared() ? ", shared world" : "");
+      char note[160];
+      CopyString(s_net_game_mode, sizeof s_net_game_mode, game ? game->id : "");
+      if (game && !game->enabled) ToggleMod(game);
+      snprintf(note, sizeof note, "Hosting on UDP port %d%s%s", port,
+               Dkc1NetShared() ? ", shared world" : "",
+               game ? (game->enabled ? ", game mode" : ", game mode could not start") : "");
       Dkc1ModsNotify(note);
       fprintf(stderr, "[net] %s\n", note);
       *cur = 0;
@@ -3150,6 +3241,7 @@ static void OnlineInput(int action, int *cur) {
       snprintf(s_online.message, sizeof s_online.message, "Cannot host: %s", error);
     }
   } else if (*cur == kOnlineJoin) {
+    s_net_game_mode[0] = 0; /* the host says which */
     if (!s_online.address[0]) {
       snprintf(s_online.message, sizeof s_online.message, "Type the host's address first");
     } else if (Dkc1NetJoin(s_online.address, s_net_name, error, sizeof error)) {
@@ -3955,7 +4047,16 @@ static void DrawOnlinePage(void) {
     y += 16;
     DrawTextField(tx, y, max_width, "Port", s_online.port, false,
                   cur == kOnlinePort, s_online.field == kOnlinePort);
-    y += 18;
+    y += 17;
+    {
+      const Mod *game = OnlineModeMod();
+      char label[160];
+      snprintf(label, sizeof label, "Game mode: < %s >", game ? game->name : "Free play");
+      DrawPointer(cur == kOnlineMode, tx, y);
+      DrawMarquee(label, tx + 10, y, max_width - 10,
+                  cur == kOnlineMode ? kMenuHi : kMenuText, cur == kOnlineMode, &s_online, 1);
+      y += 13;
+    }
     DrawPointer(cur == kOnlineShared, tx, y);
     int lx = DrawCheckbox(tx + 10, y, shared, cur == kOnlineShared ? kMenuHi : kMenuText);
     DrawText("Shared world (when you host)", lx, y, cur == kOnlineShared ? kMenuHi : kMenuText, 1);
@@ -3978,7 +4079,14 @@ static void DrawOnlinePage(void) {
     const uint32_t c = cur == kOnlineSharedOn ? kMenuHi : kMenuText;
     int lx = DrawCheckbox(tx + 10, y, shared, c);
     DrawText(mode == kDkc1NetHosting ? "Shared world" : "Shared world (set by the host)", lx, y, c, 1);
-    y += 14;
+    y += 12;
+    {
+      const Mod *game = s_net_game_mode[0] ? FindMod(s_net_game_mode) : NULL;
+      snprintf(line, sizeof line, "Game mode: %s",
+               !s_net_game_mode[0] ? "Free play" : game ? game->name : s_net_game_mode);
+      DrawMarquee(line, tx + 10, y, max_width - 10, kMenuDim, false, &s_online, 2);
+      y += 13;
+    }
     DrawTextField(tx, y, max_width, "Chat", s_online.chat, false,
                   cur == kOnlineChat, s_online.field == kOnlineChat);
     y += 16;
@@ -4341,7 +4449,157 @@ static bool OverlayNeeded(void) {
   return false;
 }
 
+/* ---- Compact on-screen messages ------------------------------------------ */
+
+/* A 3x5 capital font for the compact messages (lower case draws as capitals),
+ * drawn for this project. Rows top to bottom, 4 is the left column. */
+static const uint8_t kTinyFont[95][5] = {
+  {0x0, 0x0, 0x0, 0x0, 0x0}, /*   */
+  {0x2, 0x2, 0x2, 0x0, 0x2}, /* ! */
+  {0x5, 0x5, 0x0, 0x0, 0x0}, /* " */
+  {0x5, 0x7, 0x5, 0x7, 0x5}, /* # */
+  {0x3, 0x6, 0x2, 0x3, 0x6}, /* $ */
+  {0x5, 0x1, 0x2, 0x4, 0x5}, /* % */
+  {0x2, 0x5, 0x2, 0x5, 0x3}, /* & */
+  {0x2, 0x2, 0x0, 0x0, 0x0}, /* ' */
+  {0x1, 0x2, 0x2, 0x2, 0x1}, /* ( */
+  {0x4, 0x2, 0x2, 0x2, 0x4}, /* ) */
+  {0x0, 0x5, 0x2, 0x5, 0x0}, /* star */
+  {0x0, 0x2, 0x7, 0x2, 0x0}, /* + */
+  {0x0, 0x0, 0x0, 0x2, 0x4}, /* , */
+  {0x0, 0x0, 0x7, 0x0, 0x0}, /* - */
+  {0x0, 0x0, 0x0, 0x0, 0x2}, /* . */
+  {0x1, 0x1, 0x2, 0x4, 0x4}, /* slash */
+  {0x7, 0x5, 0x5, 0x5, 0x7}, /* 0 */
+  {0x2, 0x6, 0x2, 0x2, 0x7}, /* 1 */
+  {0x7, 0x1, 0x7, 0x4, 0x7}, /* 2 */
+  {0x7, 0x1, 0x3, 0x1, 0x7}, /* 3 */
+  {0x5, 0x5, 0x7, 0x1, 0x1}, /* 4 */
+  {0x7, 0x4, 0x7, 0x1, 0x7}, /* 5 */
+  {0x7, 0x4, 0x7, 0x5, 0x7}, /* 6 */
+  {0x7, 0x1, 0x2, 0x2, 0x2}, /* 7 */
+  {0x7, 0x5, 0x7, 0x5, 0x7}, /* 8 */
+  {0x7, 0x5, 0x7, 0x1, 0x7}, /* 9 */
+  {0x0, 0x2, 0x0, 0x2, 0x0}, /* : */
+  {0x0, 0x2, 0x0, 0x2, 0x4}, /* ; */
+  {0x1, 0x2, 0x4, 0x2, 0x1}, /* < */
+  {0x0, 0x7, 0x0, 0x7, 0x0}, /* = */
+  {0x4, 0x2, 0x1, 0x2, 0x4}, /* > */
+  {0x7, 0x1, 0x2, 0x0, 0x2}, /* ? */
+  {0x2, 0x5, 0x7, 0x4, 0x3}, /* @ */
+  {0x2, 0x5, 0x7, 0x5, 0x5}, /* A */
+  {0x6, 0x5, 0x6, 0x5, 0x6}, /* B */
+  {0x3, 0x4, 0x4, 0x4, 0x3}, /* C */
+  {0x6, 0x5, 0x5, 0x5, 0x6}, /* D */
+  {0x7, 0x4, 0x6, 0x4, 0x7}, /* E */
+  {0x7, 0x4, 0x6, 0x4, 0x4}, /* F */
+  {0x3, 0x4, 0x5, 0x5, 0x3}, /* G */
+  {0x5, 0x5, 0x7, 0x5, 0x5}, /* H */
+  {0x7, 0x2, 0x2, 0x2, 0x7}, /* I */
+  {0x1, 0x1, 0x1, 0x5, 0x2}, /* J */
+  {0x5, 0x5, 0x6, 0x5, 0x5}, /* K */
+  {0x4, 0x4, 0x4, 0x4, 0x7}, /* L */
+  {0x5, 0x7, 0x7, 0x5, 0x5}, /* M */
+  {0x6, 0x5, 0x5, 0x5, 0x5}, /* N */
+  {0x2, 0x5, 0x5, 0x5, 0x2}, /* O */
+  {0x6, 0x5, 0x6, 0x4, 0x4}, /* P */
+  {0x2, 0x5, 0x5, 0x7, 0x3}, /* Q */
+  {0x6, 0x5, 0x6, 0x5, 0x5}, /* R */
+  {0x3, 0x4, 0x2, 0x1, 0x6}, /* S */
+  {0x7, 0x2, 0x2, 0x2, 0x2}, /* T */
+  {0x5, 0x5, 0x5, 0x5, 0x7}, /* U */
+  {0x5, 0x5, 0x5, 0x2, 0x2}, /* V */
+  {0x5, 0x5, 0x7, 0x7, 0x5}, /* W */
+  {0x5, 0x5, 0x2, 0x5, 0x5}, /* X */
+  {0x5, 0x5, 0x2, 0x2, 0x2}, /* Y */
+  {0x7, 0x1, 0x2, 0x4, 0x7}, /* Z */
+  {0x6, 0x4, 0x4, 0x4, 0x6}, /* [ */
+  {0x4, 0x4, 0x2, 0x1, 0x1}, /* backslash */
+  {0x3, 0x1, 0x1, 0x1, 0x3}, /* ] */
+  {0x2, 0x5, 0x0, 0x0, 0x0}, /* ^ */
+  {0x0, 0x0, 0x0, 0x0, 0x7}, /* _ */
+  {0x4, 0x2, 0x0, 0x0, 0x0}, /* ` */
+  {0x2, 0x5, 0x7, 0x5, 0x5}, /* a */
+  {0x6, 0x5, 0x6, 0x5, 0x6}, /* b */
+  {0x3, 0x4, 0x4, 0x4, 0x3}, /* c */
+  {0x6, 0x5, 0x5, 0x5, 0x6}, /* d */
+  {0x7, 0x4, 0x6, 0x4, 0x7}, /* e */
+  {0x7, 0x4, 0x6, 0x4, 0x4}, /* f */
+  {0x3, 0x4, 0x5, 0x5, 0x3}, /* g */
+  {0x5, 0x5, 0x7, 0x5, 0x5}, /* h */
+  {0x7, 0x2, 0x2, 0x2, 0x7}, /* i */
+  {0x1, 0x1, 0x1, 0x5, 0x2}, /* j */
+  {0x5, 0x5, 0x6, 0x5, 0x5}, /* k */
+  {0x4, 0x4, 0x4, 0x4, 0x7}, /* l */
+  {0x5, 0x7, 0x7, 0x5, 0x5}, /* m */
+  {0x6, 0x5, 0x5, 0x5, 0x5}, /* n */
+  {0x2, 0x5, 0x5, 0x5, 0x2}, /* o */
+  {0x6, 0x5, 0x6, 0x4, 0x4}, /* p */
+  {0x2, 0x5, 0x5, 0x7, 0x3}, /* q */
+  {0x6, 0x5, 0x6, 0x5, 0x5}, /* r */
+  {0x3, 0x4, 0x2, 0x1, 0x6}, /* s */
+  {0x7, 0x2, 0x2, 0x2, 0x2}, /* t */
+  {0x5, 0x5, 0x5, 0x5, 0x7}, /* u */
+  {0x5, 0x5, 0x5, 0x2, 0x2}, /* v */
+  {0x5, 0x5, 0x7, 0x7, 0x5}, /* w */
+  {0x5, 0x5, 0x2, 0x5, 0x5}, /* x */
+  {0x5, 0x5, 0x2, 0x2, 0x2}, /* y */
+  {0x7, 0x1, 0x2, 0x4, 0x7}, /* z */
+  {0x3, 0x2, 0x6, 0x2, 0x3}, /* { */
+  {0x2, 0x2, 0x2, 0x2, 0x2}, /* | */
+  {0x6, 0x2, 0x3, 0x2, 0x6}, /* } */
+  {0x0, 0x3, 0x6, 0x0, 0x0}, /* ~ */
+};
+enum { kTinyAdvance = 4, kTinyLine = 7 };
+
+/* One line with a one-pixel dark outline; alpha in the colours' top byte
+ * as everywhere (0 opaque). */
+static void DrawTinyText(const char *text, int x, int y, uint32_t color, uint32_t outline) {
+  for (int pass = 0; pass < 2; pass++) {
+    int cx = x;
+    for (const unsigned char *s = (const unsigned char *)text; *s && *s != '\n'; s++) {
+      int c = *s;
+      if (c < 32 || c > 126) c = '?';
+      const uint8_t *g = kTinyFont[c - 32];
+      for (int row = 0; row < 5; row++)
+        for (int col = 0; col < 3; col++) {
+          if (!(g[row] & (4 >> col))) continue;
+          if (pass == 0) FillRect(cx + col - 1, y + row - 1, 3, 3, outline);
+          else FillRect(cx + col, y + row, 1, 1, color);
+        }
+      cx += kTinyAdvance;
+    }
+  }
+}
+
+/* kDkc1Messages*: how DrawNotes shows messages. */
+static int s_message_style;
+void Dkc1ModsSetMessageStyle(int style) {
+  s_message_style = style < 0 || style > 2 ? 0 : style;
+}
+
+/* Compact: small outlined capitals, no box, stacked up from the bottom-left
+ * corner, newest at the bottom. */
+static void DrawNotesCompact(void) {
+  int n = 0;
+  for (int i = 0; i < kMaxNotes; i++) n += s_notes[i].frames > 0 && s_notes[i].text[0];
+  int y = s_canvas.h - 3 - n * kTinyLine + 1;
+  for (int i = 0; i < kMaxNotes; i++) {
+    if (s_notes[i].frames <= 0 || !s_notes[i].text[0]) continue;
+    const uint32_t fade = s_notes[i].frames < 30
+        ? (uint32_t)(255 - s_notes[i].frames * 255 / 30) : 0;
+    const uint32_t shade = 0x60u + fade * (255u - 0x60u) / 255u;
+    DrawTinyText(s_notes[i].text, 3, y, (fade << 24) | 0xffffffu, (shade << 24) | 0x101010u);
+    y += kTinyLine;
+  }
+}
+
 static void DrawNotes(void) {
+  if (s_message_style == 2) return;
+  if (s_message_style == 1) {
+    DrawNotesCompact();
+    return;
+  }
   int y = 4;
   for (int i = 0; i < kMaxNotes; i++) {
     if (s_notes[i].frames <= 0 || !s_notes[i].text[0]) continue;

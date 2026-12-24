@@ -198,5 +198,94 @@ class GraphicsApiTests(unittest.TestCase):
         self.assertIn("if (api == kDkc1ApiOpenGles2) return false;", HOST)
 
 
+
+DSP = (ROOT / "snesrecomp" / "runner" / "src" / "snes" / "dsp.c").read_text(encoding="utf-8")
+DSP_H = (ROOT / "snesrecomp" / "runner" / "src" / "snes" / "dsp.h").read_text(encoding="utf-8")
+SPC = ROOT / "reference" / "disassembly" / "DKC1" / "SPC700" / "SPC700_Engine_DKC1.asm"
+GFX = (RUNNER / "desktop_graphics.c").read_text(encoding="utf-8")
+PLATFORMS = {name: (RUNNER / name).read_text(encoding="utf-8")
+             for name in ("linux_platform.c", "windows_platform.c", "macos_pause_menu.m")}
+
+
+class OnlineGameModeTests(unittest.TestCase):
+    def test_header_marks_game_modes_and_golden_banana_is_one(self):
+        self.assertIn('m->game_mode = strstr(clean, "game mode") != NULL;', MODS)
+        golden = (ROOT / "mods" / "dkc-golden" / "main.lua").read_text(encoding="utf-8")
+        self.assertIn("-- online: game mode", golden.splitlines()[:20])
+
+    def test_mode_line_is_hidden_and_only_taken_from_the_host(self):
+        self.assertIn('static const char kModeLine[] = "#mode:";', MODS)
+        chat = MODS[MODS.index("strncmp(e.text, kModeLine"):]
+        chat = chat[:chat.index("break;")]
+        self.assertIn("e.player == 0", chat)
+        self.assertIn("NetReceiveMode", chat)
+
+    def test_receiving_needs_a_local_game_mode_mod(self):
+        body = function(MODS, "static void NetReceiveMode(")
+        self.assertIn("m->game_mode", body)
+        self.assertIn("you do not have that mod", body)
+
+    def test_joiners_hear_the_mode_and_lua_can_read_it(self):
+        self.assertIn("if (s_net_game_mode[0]) NetAnnounceMode();", MODS)
+        self.assertIn('{"mode", L_NetMode}', MODS)
+        self.assertIn("kOnlineMode", MODS)
+
+    def test_art_mods_stay_out_of_git(self):
+        ignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("golden_banana.png", ignore)
+
+
+class MessageStyleTests(unittest.TestCase):
+    def test_tiny_font_covers_printable_ascii(self):
+        table = MODS[MODS.index("static const uint8_t kTinyFont[95][5] = {"):]
+        table = table[:table.index("};")]
+        self.assertEqual(len(re.findall(r"\{0x[0-9a-f]+(?:, 0x[0-9a-f]+){4}\}", table)), 95)
+
+    def test_styles_normal_compact_off(self):
+        body = function(MODS, "static void DrawNotes(void) {")
+        self.assertIn("if (s_message_style == 2) return;", body)
+        self.assertIn("DrawNotesCompact();", body)
+        self.assertIn('"On-screen messages", "Normal|Compact|Off"', HOST)
+        self.assertIn("Dkc1ModsSetMessageStyle(s_graphics.messages);", HOST)
+        self.assertIn("s->messages=Clamp(s->messages,0,2);", GFX)
+        for name, text in PLATFORMS.items():
+            self.assertIn("messages", text, name)
+
+
+class VoiceVolumeTests(unittest.TestCase):
+    def test_both_full_keeps_the_dsp_path_untouched(self):
+        body = function(HOST, "static void ApplyVoiceVolumes(void) {")
+        self.assertIn("if (music >= 100 && sfx >= 100)", body)
+        self.assertIn("dsp_setVoiceClassGain(g_snes->apu->dsp, -1, 256, 256);", body)
+        sample = function(DSP, "static inline int dsp_voiceSample(")
+        self.assertIn("if (dsp->voice_class_adr < 0) return s;", sample)
+        self.assertIn("dsp->voice_class_adr = -1;", function(DSP, "Dsp* dsp_init("))
+
+    def test_gain_fields_stay_outside_save_states(self):
+        struct = DSP_H[DSP_H.index("struct Dsp {"):]
+        self.assertLess(struct.index("voice_class_gain"), struct.index("uint8_t ram[0x80];"))
+        self.assertIn("sizeof(Dsp) - offsetof(Dsp, ram)", DSP)
+
+    def test_dry_mix_and_echo_input_both_use_the_gain(self):
+        self.assertEqual(DSP.count("const int s = dsp_voiceSample(dsp, i);"), 2)
+
+    def test_flag_address_is_the_drivers_effect_voice_table(self):
+        self.assertIn("kDkcSfxVoiceFlags = 0x01A0", HOST)
+        if not SPC.is_file():
+            self.skipTest("reference disassembly not present")
+        asm = SPC.read_text(encoding="utf-8", errors="replace")
+        start = asm[asm.index("CODE_1173:"):]
+        self.assertIn("MOV $01A0+x, A", start[:start.index("MOV $F2, #$3D")])
+        end = asm[asm.index("CODE_0A69:"):]
+        end = end[:end.index("CODE_0AB2:")]
+        self.assertIn("MOV $01A0+x, A", end)
+
+    def test_settings_are_saved_everywhere(self):
+        self.assertIn(".music_volume=100, .sfx_volume=100", GFX)
+        for name, text in PLATFORMS.items():
+            self.assertIn("music_volume", text, name)
+            self.assertIn("sfx_volume", text, name)
+
+
 if __name__ == "__main__":
     unittest.main()
