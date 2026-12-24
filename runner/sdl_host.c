@@ -2211,6 +2211,7 @@ static bool ConfirmReset(void) {
 /* Like the console's reset button: the game starts again from power-on and
  * the in-game saves stay. Quick saves, settings, mods and an online session
  * are left alone. */
+static void ResetGameNow(void);
 static void ResetGame(void) {
   if (Dkc1ModMenuIsLauncher() || !s_power_on) return; /* not started yet */
   StopControllerRumble();
@@ -2223,6 +2224,19 @@ static void ResetGame(void) {
     s_reanchor_pacer = 1;
     return;
   }
+  ResetGameNow();
+}
+
+/* The in-game menu's Reset Game (it has asked already): runs at the top of
+ * the next loop pass, outside the menu's own input handling. */
+static int s_reset_requested;
+static void ResetFromMenu(void) { s_reset_requested = 1; }
+
+static void ResetGameNow(void) {
+  if (Dkc1ModMenuIsLauncher() || !s_power_on) return;
+  StopControllerRumble();
+  s_input_release_gate = 1;
+  s_host_actions = s_previous_host_actions = 0;
   if (Dkc1ModMenuIsOpen()) {
     Dkc1ModMenuClose();
     OverlayMenuClosed();
@@ -2248,6 +2262,8 @@ static void ResetGame(void) {
   Dkc1AchievementsStateLoaded();
   Dkc1BeginDrawing(s_pixels, (size_t)s_width * 4);
   SyncTextInput();
+  ResetAudioTimeline(); /* resumes after a fresh preroll */
+  s_reanchor_pacer = 1;
   snprintf(s_status, sizeof s_status, "game reset");
 }
 
@@ -3466,6 +3482,7 @@ int main(int argc, char **argv) {
     BuildSettingItems();
     mods.settings = &s_host_settings;
     mods.quit = QuitFromMenu;
+    mods.reset_game = ResetFromMenu;
     /* The DK64 ROM for the menu textures: next to the DKC ROM, in the user
      * folder or next to the executable. */
     static char rom_dir[PATH_MAX], base_dir[1100];
@@ -3653,6 +3670,10 @@ int main(int argc, char **argv) {
   PacingLogInit(&pacing_log);
 
   while (s_running) {
+    if (s_reset_requested) {
+      s_reset_requested = 0;
+      ResetGameNow();
+    }
     if (s_paused && !s_step_once) {
       PollEvents();
       if (!s_running)

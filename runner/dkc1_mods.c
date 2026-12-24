@@ -2741,6 +2741,7 @@ static struct {
   int capture;  /* host setting waiting for a key or button, or -1 */
   int capture_frames;
   int first;    /* first row drawn on kPageSettingList */
+  bool reset_armed; /* Reset Game chosen once: the next A confirms */
   unsigned tick; /* menu redraws, for the pointer animation */
 } s_menu = {.capture = -1};
 
@@ -2748,7 +2749,7 @@ static struct {
  * start menu offers Play and Quit, the in-game menu Continue and the mod
  * folder tools. */
 enum { kMainContinue, kMainOptions, kMainMods, kMainOnline, kMainRa,
-       kMainReload, kMainFolder, kMainQuit, kMainCount };
+       kMainReset, kMainReload, kMainFolder, kMainQuit, kMainCount };
 
 static int MainItems(int *ids) {
   int n = 0;
@@ -2769,6 +2770,7 @@ static int MainItems(int *ids) {
     if (s_config.quit) ids[n++] = kMainQuit;
     return n;
   }
+  if (s_config.reset_game) ids[n++] = kMainReset;
   ids[n++] = kMainReload;
   if (s_config.open_folder) ids[n++] = kMainFolder;
   return n;
@@ -3193,6 +3195,7 @@ void Dkc1ModMenuOpen(void) {
   if (!s_initialized) return;
   s_menu.open = true;
   s_menu.page = kPageMain;
+  s_menu.reset_armed = false;
 }
 void Dkc1ModMenuClose(void) {
   s_menu.open = false;
@@ -3264,6 +3267,9 @@ void Dkc1ModMenuInput(int action) {
     return;
   }
   if (action == kDkc1ModMenuErase) action = kDkc1ModMenuBack;
+  /* Reset Game asks once more; anything but A on it again cancels. */
+  const bool was_armed = s_menu.reset_armed;
+  s_menu.reset_armed = false;
   int main_ids[kMainCount];
   const int main_count = MainItems(main_ids);
   int count = s_menu.page == kPageMain ? main_count
@@ -3288,6 +3294,10 @@ void Dkc1ModMenuInput(int action) {
 #ifdef DKC1_HAVE_RCHEEVOS
     else if (id == kMainRa) RaOpen();
 #endif
+    else if (id == kMainReset) {
+      if (was_armed) s_config.reset_game();
+      else s_menu.reset_armed = true;
+    }
     else if (id == kMainReload) Dkc1ModsReload();
     else if (id == kMainFolder) s_config.open_folder(s_dirs[0]);
   } else if (s_menu.page == kPageMods && count) {
@@ -4094,6 +4104,8 @@ static void DrawMenu(void) {
                   players == 1 ? "" : "s", Dkc1NetShared() ? ", shared" : "");
     const char *names[kMainCount] = {"Continue", "Options", mods_label,
                                      online_label, "RetroAchievements",
+                                     s_menu.reset_armed ? "Reset Game? A again: yes"
+                                                        : "Reset Game",
                                      "Reload mods", "Open mods folder", "Quit"};
     int ids[kMainCount];
     const int n = MainItems(ids);

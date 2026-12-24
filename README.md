@@ -44,8 +44,9 @@ OpenGL ES 2, Metal or Software, for old hardware too; see
 Online, every ghost wears the character skin its player is using (with the
 `skin-pack` and `dixie-kong` mods, shared outside this repository), in all
 online modes. **Reset
-Game**, on the menu bar, restarts the game from power-on after a
-confirmation; in-game saves and the online session are kept. See
+Game**, on the menu bar (Windows, macOS) and in the in-game menu (every
+platform, Linux included; choose it twice to confirm), restarts the game
+from power-on; in-game saves and the online session are kept. See
 [Lua mods and online play](docs/LUA_MODS.md).
 
 Starting with v0.0.12 on Windows, Candy's in-game saves persist across launches.

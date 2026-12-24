@@ -98,6 +98,9 @@ typedef struct Dkc1ModsConfig {
   const Dkc1HostSettings *settings;
   /* Optional: the start menu's Quit. */
   void (*quit)(void);
+  /* Optional: the in-game menu's Reset Game, called once the player has
+   * chosen it twice (the second time confirms). */
+  void (*reset_game)(void);
   /* Folders searched for the user's Donkey Kong 64 ROM, whose textures
    * dress the menus (see dkc1_dk64_assets.h). DKC1_DK64_ROM names the file
    * directly; DKC1_DK64_ROM=0 keeps the plain look. */

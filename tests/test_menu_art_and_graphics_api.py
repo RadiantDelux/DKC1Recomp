@@ -111,6 +111,24 @@ class MenuLayoutTests(unittest.TestCase):
                       MODS)
 
 
+class ResetGameTests(unittest.TestCase):
+    def test_in_game_menu_offers_reset_with_a_confirmation(self):
+        self.assertIn("if (s_config.reset_game) ids[n++] = kMainReset;", MODS)
+        self.assertIn("if (was_armed) s_config.reset_game();\n"
+                      "      else s_menu.reset_armed = true;", MODS)
+        self.assertIn('"Reset Game? A again: yes"', MODS)
+        self.assertIn("mods.reset_game = ResetFromMenu;", HOST)
+
+    def test_menu_reset_runs_outside_menu_input_and_keeps_saves(self):
+        loop = HOST[HOST.index("  while (s_running) {"):]
+        self.assertTrue(loop.startswith("  while (s_running) {\n    if (s_reset_requested) {"))
+        now = function(HOST, "static void ResetGameNow(void) {")
+        self.assertIn("memcpy(saves, g_sram, save_size);", now)
+        self.assertIn("RtlReset(1);", now)
+        self.assertIn("memcpy(g_sram, saves, save_size);", now)
+        self.assertNotIn("ConfirmReset", now)
+
+
 class GraphicsApiTests(unittest.TestCase):
     def test_saved_numbers_keep_their_order(self):
         header = (RUNNER / "desktop_graphics.h").read_text(encoding="utf-8")
