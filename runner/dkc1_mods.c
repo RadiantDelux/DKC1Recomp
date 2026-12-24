@@ -85,6 +85,7 @@ static int PlatformMkdir(const char *path) { return mkdir(path, 0755); }
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 #endif
 #include "stb_image.h"
+#include "dkc1_game_modes.h"
 #define STB_VORBIS_HEADER_ONLY
 #include "stb_vorbis.c"
 #if defined(__GNUC__)
@@ -204,6 +205,8 @@ typedef struct Mod {
   bool classic_font;       /* hud.font("classic"): the old 6x10 font */
   char incompatible[128];
   bool game_mode;          /* "-- online: game mode": offered on the Online page */
+  const char *builtin;     /* a built-in game mode's main.lua, else NULL */
+  size_t builtin_size;
   long long stamp;          /* newest file time in the mod, for auto reload */
   int tick_ref;            /* run()/wait() scheduler from the prelude */
   float game_volume;       /* requested game sound level, 0..1 */
@@ -258,6 +261,9 @@ static char s_override[1024];
 static bool s_has_override;
 static Mod s_mods[kMaxMods];
 static int s_mod_count;
+/* s_mods[0..s_list_count) are the folder mods the Mods page lists; the
+ * built-in game modes follow them. */
+static int s_list_count;
 static bool s_initialized;
 static GameSnapshot s_prev;
 static uint32_t s_input_now, s_input_prev;
@@ -359,7 +365,7 @@ static void SaveEnabledList(void) {
   if (!f) return;
   fputs("# Mods enabled from the in-game Mods menu, one id per line.\n", f);
   for (int i = 0; i < s_mod_count; i++)
-    if (s_mods[i].enabled) fprintf(f, "%s\n", s_mods[i].id);
+    if (s_mods[i].enabled && !s_mods[i].builtin) fprintf(f, "%s\n", s_mods[i].id);
   fclose(f);
 }
 
@@ -567,7 +573,10 @@ static bool ModCreateState(Mod *m);
 static bool ModLoad(Mod *m) {
   if (!ModCreateState(m)) return false;
   lua_State *L = m->L;
-  if (luaL_loadfilex(L, m->main, "t") != LUA_OK) {
+  const int rc = m->builtin
+      ? luaL_loadbufferx(L, m->builtin, m->builtin_size, m->main, "t")
+      : luaL_loadfilex(L, m->main, "t");
+  if (rc != LUA_OK) {
     char message[2048];
     CopyString(message, sizeof message, lua_tostring(L, -1));
     ModFail(m, message);
@@ -633,10 +642,14 @@ static bool ModCreateState(Mod *m) {
 /* Reads `-- key: value` header lines (sm64coopdx style) from main.lua. */
 static void ReadHeader(Mod *m) {
   CopyString(m->name, sizeof m->name, m->id);
-  FILE *f = fopen(m->main, "r");
-  if (!f) return;
+  char *file = m->builtin ? NULL : ReadWholeFile(m->main, NULL);
+  const char *text = m->builtin ? m->builtin : file;
+  if (!text) return;
   char line[512];
-  for (int n = 0; n < 40 && fgets(line, sizeof line, f); n++) {
+  for (int n = 0; n < 40 && *text; n++) {
+    const size_t len = strcspn(text, "\n");
+    snprintf(line, sizeof line, "%.*s", (int)(len < sizeof line - 1 ? len : sizeof line - 1), text);
+    text += len + (text[len] == '\n');
     char *p = line;
     while (*p == ' ' || *p == '\t') p++;
     if (strncmp(p, "--", 2) != 0) {
@@ -676,7 +689,7 @@ static void ReadHeader(Mod *m) {
       m->game_mode = strstr(clean, "game mode") != NULL;
     }
   }
-  fclose(f);
+  free(file);
 }
 
 static Mod *FindMod(const char *id) {
@@ -688,6 +701,36 @@ static Mod *FindMod(const char *id) {
 static int CompareMods(const void *a, const void *b) {
   return strcmp(((const Mod *)a)->id, ((const Mod *)b)->id);
 }
+
+/* A built-in game mode's id (game_modes/<id>, compiled in). */
+static bool IsGameModeId(const char *id) {
+  for (int i = 0; i < kGameModeFileCount; i++)
+    if (!strcmp(kGameModeFiles[i].mode, id)) return true;
+  return false;
+}
+
+/* The built-in game modes, after the folder mods: never listed on the Mods
+ * page, turned on from the Online page's Game mode row. */
+static void AddGameModes(void) {
+  for (int i = 0; i < kGameModeFileCount && s_mod_count < kMaxMods; i++) {
+    const GameModeFile *gm = &kGameModeFiles[i];
+    if (strcmp(gm->name, "main.lua") != 0 || FindMod(gm->mode)) continue;
+    Mod *m = &s_mods[s_mod_count++];
+    memset(m, 0, sizeof *m);
+    CopyString(m->id, sizeof m->id, gm->mode);
+    /* Its folder in the user's mods, for storage-free extras; it need not exist. */
+    snprintf(m->dir, sizeof m->dir, "%s/%s", s_config.mod_dir_count ? s_dirs[0] : ".", gm->mode);
+    snprintf(m->main, sizeof m->main, "=%s", gm->mode);
+    m->builtin = (const char *)gm->data;
+    m->builtin_size = gm->size;
+    ReadHeader(m);
+    m->game_mode = true;
+  }
+}
+
+static const char *SavedGameMode(void);
+static struct Mod *OnlineModeMod(void);
+static void ToggleMod(Mod *m);
 
 static void ScanDir(const char *root) {
   ModDir *dir = ModDirOpen(root);
@@ -712,6 +755,7 @@ static void ScanDir(const char *root) {
       single = true;
     }
     if (FindMod(id)) continue; /* an earlier folder already has this id */
+    if (IsGameModeId(id)) continue; /* the built-in game mode wins */
     Mod *m = &s_mods[s_mod_count++];
     memset(m, 0, sizeof *m);
     CopyString(m->id, sizeof m->id, id);
@@ -735,6 +779,8 @@ static void LoadAll(void) {
   s_mod_count = 0;
   for (int i = 0; i < s_config.mod_dir_count; i++) ScanDir(s_dirs[i]);
   qsort(s_mods, (size_t)s_mod_count, sizeof *s_mods, CompareMods);
+  s_list_count = s_mod_count;
+  AddGameModes();
   /* Skins for the online ghosts, also from mods that are off. */
   Dkc1GhostSkinsFree();
   int skins = 0;
@@ -748,7 +794,8 @@ static void LoadAll(void) {
   for (int i = 0; i < s_mod_count; i++) {
     Mod *m = &s_mods[i];
     m->enabled = s_has_override ? IdInList(s_override, m->id)
-                                : (saved && IdInList(saved, m->id));
+               : m->builtin ? !strcmp(SavedGameMode(), m->id)
+                            : (saved && IdInList(saved, m->id));
     char other[96];
     if (m->enabled && IncompatibleWithEnabled(m, other, sizeof other)) {
       m->enabled = false;
@@ -818,6 +865,11 @@ void Dkc1ModsInit(const Dkc1ModsConfig *config) {
   int enabled = Dkc1ModsEnabledCount();
   fprintf(stderr, "[mods] %d found, %d enabled\n", s_mod_count, enabled);
   OnlineLoad();
+  /* The saved game mode, now that online.cfg is read. */
+  if (!s_has_override) {
+    Mod *mode = OnlineModeMod();
+    if (mode && mode->builtin && !mode->enabled) ToggleMod(mode);
+  }
   NetStartFromEnvironment();
 }
 
@@ -845,6 +897,14 @@ void Dkc1ModsReload(void) {
 int Dkc1ModsEnabledCount(void) {
   int n = 0;
   for (int i = 0; i < s_mod_count; i++)
+    if (s_mods[i].enabled && s_mods[i].L) n++;
+  return n;
+}
+
+/* Enabled mods among those the Mods page lists. */
+static int ListedEnabledCount(void) {
+  int n = 0;
+  for (int i = 0; i < s_list_count; i++)
     if (s_mods[i].enabled && s_mods[i].L) n++;
   return n;
 }
@@ -2061,6 +2121,18 @@ static int L_LoadImage(lua_State *L) {
   snprintf(path, sizeof path, "%s/%s", m->dir, name);
   int w, h, n;
   unsigned char *data = stbi_load(path, &w, &h, &n, 4);
+  /* Built-in modes draw from the ROM what is not in their folder: the
+   * golden banana is the game's giant banana recoloured gold. */
+  if (!data && m->builtin && !strcmp(name, "golden_banana.png")) {
+    uint32_t *px;
+    if (!Dkc1GoldenBananaSheet(&px, &w, &h)) return luaL_error(L, "no ROM for '%s'", name);
+    Image *img = &m->images[m->image_count];
+    img->w = w;
+    img->h = h;
+    img->px = px;
+    lua_pushinteger(L, ++m->image_count);
+    return 1;
+  }
   if (!data) return luaL_error(L, "cannot load image '%s': %s", name, stbi_failure_reason());
   if (w > 1024 || h > 1024) {
     stbi_image_free(data);
@@ -2318,18 +2390,27 @@ static void NetAnnounceMode(void) {
   Dkc1NetSay(line);
 }
 
-/* A mode line from the host: use that mod, or say we do not have it. */
+/* Turns `want` on (NULL: free play) and every other game mode off. */
+static void UseGameMode(Mod *want) {
+  for (int i = 0; i < s_mod_count; i++)
+    if (s_mods[i].game_mode && s_mods[i].enabled && &s_mods[i] != want) ToggleMod(&s_mods[i]);
+  if (want && !want->enabled) ToggleMod(want);
+}
+
+/* A mode line from the host: use that mode, or say we do not have it. */
 static void NetReceiveMode(const char *id) {
   char note[200];
   CopyString(s_net_game_mode, sizeof s_net_game_mode, id);
-  if (!id[0]) return;
-  Mod *m = FindMod(id);
-  if (!m || !m->game_mode) {
-    snprintf(note, sizeof note, "The host plays '%s'; you do not have that mod", id);
-    Dkc1ModsNotify(note);
+  Mod *m = id[0] ? FindMod(id) : NULL;
+  if (!id[0] || !m || !m->game_mode) {
+    UseGameMode(NULL);
+    if (id[0]) {
+      snprintf(note, sizeof note, "The host plays '%s', which this game does not have", id);
+      Dkc1ModsNotify(note);
+    }
     return;
   }
-  if (!m->enabled) ToggleMod(m);
+  UseGameMode(m);
   snprintf(note, sizeof note, m->enabled ? "Game mode: %s" : "Could not start %s",
            m->name);
   Dkc1ModsNotify(note);
@@ -2354,7 +2435,7 @@ static void NetEvents(void) {
     case kDkc1NetEventJoin:
       snprintf(note, sizeof note, "%s joined", e.name);
       Dkc1ModsNotify(note);
-      if (s_net_game_mode[0]) NetAnnounceMode();
+      NetAnnounceMode(); /* free play too, so a joiner's own mode stops */
       Fire(kHookNetJoin, PushNetCall, &call);
       break;
     case kDkc1NetEventLeave:
@@ -3062,7 +3143,11 @@ static void OnlineStepMode(int step) {
   if (next < 0) s_online.mode[0] = 0;
   else CopyString(s_online.mode, sizeof s_online.mode, s_mods[ids[next]].id);
   OnlineSave();
+  /* Offline it starts now; online it waits for the next game. */
+  if (Dkc1NetGetMode() == kDkc1NetOff) UseGameMode(OnlineModeMod());
 }
+
+static const char *SavedGameMode(void) { return s_online.mode; }
 
 static void OnlineSetPort(int port) {
   snprintf(s_online.port, sizeof s_online.port, "%d", port);
@@ -3212,6 +3297,7 @@ static void OnlineInput(int action, int *cur) {
     } else if (*cur == kOnlineLeave) {
       Dkc1NetLeave();
       s_net_game_mode[0] = 0;
+      UseGameMode(OnlineModeMod()); /* back to this player's own choice */
       Dkc1ModsNotify("Left the online game");
       *cur = 0;
     }
@@ -3230,7 +3316,7 @@ static void OnlineInput(int action, int *cur) {
     if (Dkc1NetHost(port, s_net_name, error, sizeof error)) {
       char note[160];
       CopyString(s_net_game_mode, sizeof s_net_game_mode, game ? game->id : "");
-      if (game && !game->enabled) ToggleMod(game);
+      UseGameMode(game);
       snprintf(note, sizeof note, "Hosting on UDP port %d%s%s", port,
                Dkc1NetShared() ? ", shared world" : "",
                game ? (game->enabled ? ", game mode" : ", game mode could not start") : "");
@@ -3369,8 +3455,8 @@ void Dkc1ModMenuInput(int action) {
   int main_ids[kMainCount];
   const int main_count = MainItems(main_ids);
   int count = s_menu.page == kPageMain ? main_count
-            : s_menu.page == kPageMods ? s_mod_count
-            : (s_menu.mod < s_mod_count ? s_mods[s_menu.mod].option_count : 0);
+            : s_menu.page == kPageMods ? s_list_count
+            : (s_menu.mod < s_list_count ? s_mods[s_menu.mod].option_count : 0);
   if (action == kDkc1ModMenuBack) {
     if (s_menu.page == kPageMain) {
       if (!s_menu.launcher) s_menu.open = false; /* the start menu stays */
@@ -4309,7 +4395,7 @@ static void DrawMenu(void) {
     y += 28;
     char mods_label[64];
     snprintf(mods_label, sizeof mods_label, "Mods (%d of %d enabled)",
-             Dkc1ModsEnabledCount(), s_mod_count);
+             ListedEnabledCount(), s_list_count);
     char online_label[64];
     const Dkc1NetMode net = Dkc1NetGetMode();
     int players = 0;
@@ -4350,7 +4436,7 @@ static void DrawMenu(void) {
   if (s_menu.page == kPageMods) {
     DrawHeading("MODS", tx, y, 20, 2);
     y += 26;
-    if (!s_mod_count) {
+    if (!s_list_count) {
       WrapText("No mods found. Copy a folder with main.lua (or a .lua "
                "file) into the mods folder and choose Reload mods.",
                tx, y, max_width, 6, kMenuText);
@@ -4364,13 +4450,13 @@ static void DrawMenu(void) {
     const int fy = y0 + panel_h - 20 - kAboutLines * kDkc1ModFontHeight;
     const int list_rows = (fy - 6 - y) / kRowH > 1 ? (fy - 6 - y) / kRowH : 1;
     const int cur = s_menu.cursor[kPageMods];
-    const bool bar = s_mod_count > list_rows;
+    const bool bar = s_list_count > list_rows;
     const int list_w = bar ? max_width - 8 : max_width;
     int first = cur - list_rows / 2;
-    if (first > s_mod_count - list_rows) first = s_mod_count - list_rows;
+    if (first > s_list_count - list_rows) first = s_list_count - list_rows;
     if (first < 0) first = 0;
     const int list_top = y;
-    for (int i = first; i < s_mod_count && i < first + list_rows; i++) {
+    for (int i = first; i < s_list_count && i < first + list_rows; i++) {
       const Mod *m = &s_mods[i];
       const bool sel = cur == i;
       char label[160];
@@ -4384,10 +4470,10 @@ static void DrawMenu(void) {
     }
     if (bar) {
       const int track_h = list_rows * kRowH - 2;
-      int thumb_h = track_h * list_rows / s_mod_count;
+      int thumb_h = track_h * list_rows / s_list_count;
       if (thumb_h < 6) thumb_h = 6;
       const int thumb_y = list_top + (track_h - thumb_h) * first /
-                                     (s_mod_count - list_rows);
+                                     (s_list_count - list_rows);
       FillRect(tx + max_width - 3, list_top, 3, track_h, 0x80000000u);
       FillRect(tx + max_width - 3, thumb_y, 3, thumb_h, kMenuHi);
     }
@@ -5369,7 +5455,7 @@ static void WatchMods(void) {
   countdown = 60; /* about once a second */
   for (int i = 0; i < s_mod_count; i++) {
     Mod *m = &s_mods[i];
-    if (!m->enabled) continue;
+    if (!m->enabled || m->builtin) continue;
     const long long stamp = ModStamp(m);
     if (!m->stamp) { m->stamp = stamp; continue; }
     if (stamp == m->stamp) continue;

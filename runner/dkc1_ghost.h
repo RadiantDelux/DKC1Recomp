@@ -10,6 +10,11 @@
 
 void Dkc1GhostSetRom(const uint8_t *rom, size_t size);
 void Dkc1GhostFree(void);
+/* The game's giant banana (sprite $74) recoloured gold, as a sheet of 16
+ * turning frames of kDkc1GoldenBananaFrame square, 8 per row, ARGB
+ * (alpha 255 = opaque). malloc'd; false without the ROM. */
+enum { kDkc1GoldenBananaFrame = 48 };
+bool Dkc1GoldenBananaSheet(uint32_t **px, int *w, int *h);
 
 /* Pixel bounds of a pose relative to the actor position (feet at y = 0). */
 bool Dkc1GhostBounds(uint16_t pose, int *x0, int *y0, int *x1, int *y1);

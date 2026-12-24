@@ -1,5 +1,6 @@
 #include "dkc1_ghost.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,14 +50,9 @@ static uint8_t TilePixel(const uint8_t *tile, int x, int y) {
                    (((tile[17 + y * 2] >> sh) & 1) << 3));
 }
 
-static Frame *Decode(uint16_t pose) {
-  const size_t t = kPoseTable + pose;
-  if (!s_rom || t + 4 > s_rom_size) return NULL;
-  const uint16_t addr = (uint16_t)(s_rom[t] | s_rom[t + 1] << 8);
-  const uint8_t bank = s_rom[t + 2];
-  if (bank < 0xc0) return NULL;
-  const size_t st = ((size_t)(bank & 0x3f) << 16) | addr;
-  if (st + 8 > s_rom_size) return NULL;
+/* One pose's header, pieces and tiles at file offset st. */
+static Frame *DecodeAt(size_t st) {
+  if (!s_rom || st + 8 > s_rom_size) return NULL;
   const uint8_t *h = s_rom + st;
   const unsigned large = h[0], small = h[1], small_start = h[2];
   const unsigned extra = h[3], extra_start = h[4];
@@ -106,6 +102,15 @@ static Frame *Decode(uint16_t pose) {
     }
   }
   return f;
+}
+
+static Frame *Decode(uint16_t pose) {
+  const size_t t = kPoseTable + pose;
+  if (!s_rom || t + 4 > s_rom_size) return NULL;
+  const uint16_t addr = (uint16_t)(s_rom[t] | s_rom[t + 1] << 8);
+  const uint8_t bank = s_rom[t + 2];
+  if (bank < 0xc0) return NULL;
+  return DecodeAt(((size_t)(bank & 0x3f) << 16) | addr);
 }
 
 static const Frame *Get(uint16_t pose) {
@@ -354,5 +359,83 @@ bool Dkc1GhostSkinDraw(uint8_t *pixels, size_t pitch, int width, int height,
     pal[i + 1] = Rgb(c);
   }
   Blit(pixels, pitch, width, height, x, y, f, facing_left, pal, alpha);
+  return true;
+}
+
+/* ---- The golden banana ---------------------------------------------------- */
+
+enum {
+  kGiantBananaPose = 0x33c0c6,    /* $F3:C0C6, sprite $74's only pose */
+  kGiantBananaPalette = 0x3c885a, /* $BC:885A, its palette (DATA_B59013) */
+};
+
+/* A colour's brightness on a gold ramp, dark brown to pale gold. */
+static uint32_t Gold(unsigned bgr555) {
+  static const struct { float at; uint8_t r, g, b; } ramp[] = {
+      {0.00f, 48, 22, 0},    {0.20f, 110, 60, 0},   {0.42f, 190, 118, 8},
+      {0.62f, 236, 170, 24}, {0.78f, 255, 212, 64}, {0.90f, 255, 240, 150},
+      {1.00f, 255, 252, 220}};
+  const unsigned r = bgr555 & 31, g = (bgr555 >> 5) & 31, b = (bgr555 >> 10) & 31;
+  const float l = (0.30f * (float)(r << 3 | r >> 2) + 0.59f * (float)(g << 3 | g >> 2) +
+                   0.11f * (float)(b << 3 | b >> 2)) / 255.0f;
+  size_t i = 1;
+  while (i + 1 < sizeof ramp / sizeof *ramp && l > ramp[i].at) i++;
+  float t = (l - ramp[i - 1].at) / (ramp[i].at - ramp[i - 1].at);
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const uint32_t R = (uint32_t)(ramp[i - 1].r + (ramp[i].r - ramp[i - 1].r) * t);
+  const uint32_t G = (uint32_t)(ramp[i - 1].g + (ramp[i].g - ramp[i - 1].g) * t);
+  const uint32_t B = (uint32_t)(ramp[i - 1].b + (ramp[i].b - ramp[i - 1].b) * t);
+  return R << 16 | G << 8 | B;
+}
+
+bool Dkc1GoldenBananaSheet(uint32_t **out, int *out_w, int *out_h) {
+  enum { kSize = kDkc1GoldenBananaFrame, kSub = 4 };
+  *out = NULL;
+  Frame *f = DecodeAt(kGiantBananaPose);
+  if (!f) return false;
+  if (kGiantBananaPalette + 30 > s_rom_size) { free(f->px); free(f); return false; }
+  uint32_t gold[16] = {0};
+  for (int i = 0; i < 15; i++)
+    gold[i + 1] = Gold((unsigned)(s_rom[kGiantBananaPalette + i * 2] |
+                                  s_rom[kGiantBananaPalette + i * 2 + 1] << 8));
+  const int W = kSize * 8, H = kSize * 2;
+  uint32_t *px = calloc((size_t)W * H, sizeof *px);
+  if (!px) { free(f->px); free(f); return false; }
+  const float scale = (float)kSize / (float)(f->w > f->h ? f->w : f->h);
+  const float sw = (float)f->w * scale, sh = (float)f->h * scale;
+  for (int n = 0; n < 16; n++) {
+    /* A turn: the picture narrows with the cosine and is mirrored for the
+     * far side, a little darker edge-on. */
+    const float c = cosf(6.2831853f * (float)n / 16.0f);
+    const float k = fabsf(c) > 0.22f ? fabsf(c) : 0.22f;
+    const float bright = 0.72f + 0.28f * fabsf(c);
+    const float fw = sw * k;
+    for (int y = 0; y < kSize; y++)
+      for (int x = 0; x < kSize; x++) {
+        unsigned r = 0, g = 0, b = 0, hits = 0;
+        for (int sy = 0; sy < kSub; sy++)
+          for (int sx = 0; sx < kSub; sx++) {
+            float u = ((float)x + (sx + 0.5f) / kSub - ((float)kSize - fw) / 2) / fw;
+            const float v = ((float)y + (sy + 0.5f) / kSub - ((float)kSize - sh)) / sh;
+            if (c < 0) u = 1 - u;
+            if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+            const uint8_t i = f->px[(size_t)(v * f->h) * f->w + (size_t)(u * f->w)];
+            if (!i) continue;
+            r += gold[i] >> 16; g += (gold[i] >> 8) & 255; b += gold[i] & 255;
+            hits++;
+          }
+        if (hits * 2 < kSub * kSub) continue;
+        const uint32_t R = (uint32_t)((float)(r / hits) * bright);
+        const uint32_t G = (uint32_t)((float)(g / hits) * bright);
+        const uint32_t B = (uint32_t)((float)(b / hits) * bright);
+        px[(size_t)((n / 8) * kSize + y) * W + (size_t)((n % 8) * kSize + x)] =
+            0xff000000u | R << 16 | G << 8 | B;
+      }
+  }
+  free(f->px);
+  free(f);
+  *out = px;
+  *out_w = W;
+  *out_h = H;
   return true;
 }

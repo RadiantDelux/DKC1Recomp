@@ -69,9 +69,9 @@ Header (optional, in the first lines of `main.lua`):
 sharing a tag cannot be enabled together: the menu warns and does not
 enable the second one.
 
-`online: game mode` marks a mod that is a game mode for online play (DKC
-Golden Banana is one). The Online page lists those mods under **Game
-mode**; see "Game modes" in the `net` section.
+`online: game mode` marks a mod that is a game mode for online play. The
+Online page lists those mods under **Game mode**, next to the built-in DKC
+Golden Banana; see "Game modes" in the `net` section.
 
 ## Safety and errors
 
@@ -304,18 +304,35 @@ the game. Then, besides the ghosts:
   does for mods.
 
 **Game modes.** The Online page's *Game mode* row (Left/Right) picks
-*Free play* or one of the mods whose header has `-- online: game mode`.
-Hosting with a game mode turns that mod on for the host and turns the
-shared world off (a game mode runs its own rules). Every player who joins
-gets a hidden chat line `#mode:<id>` from the host (it is not shown, does
-not reach `HOOK_NET_CHAT` and is only taken from the host, player 1); the
-mod with that id is turned on if the player has it, and a message says so,
-or says that the player does not have it. Nothing is downloaded: each
-player needs the mod in their own mods folder, so art a mod cannot share
-(for example DKC Golden Banana's `golden_banana.png`) stays out of the
-download and the mod falls back to its own drawing. The choice is kept in
-`online.cfg` as `mode=`. `net.mode()` returns the id of the game mode of
-the current game, or `nil` for free play or offline.
+*Free play* or a game mode. **DKC Golden Banana** is built into the game:
+its script, `game_modes/dkc-golden/main.lua`, is compiled into the
+executable (`cmake/embed_game_modes.cmake` turns every
+`game_modes/<id>/` folder into `dkc1_game_modes.h`), so nobody installs
+anything and it is not on the Mods page. A folder mod whose header has
+`-- online: game mode` is offered in the same row; a folder mod with a
+built-in mode's id is ignored, so every player runs the same script.
+
+- Offline, choosing a mode starts it at once and *Free play* stops it.
+  The choice is kept in `online.cfg` as `mode=` and comes back at the
+  next start.
+- Hosting with a game mode turns it on for the host and turns the shared
+  world off (a game mode runs its own rules).
+- Every player who joins gets a hidden chat line `#mode:<id>` from the
+  host, `#mode:` for free play (it is not shown, does not reach
+  `HOOK_NET_CHAT` and is only taken from the host, player 1). The joiner's
+  game switches to that mode, or to free play, and says so. Leaving goes
+  back to the player's own choice.
+- `net.mode()` returns the id of the current online game's mode, or `nil`
+  for free play or offline.
+
+The golden banana is the game's own giant banana (sprite `$74`,
+its pose at `$F3:C0C6`, palette `$BC:885A`), read from the
+player's ROM when the round starts and recoloured gold
+(`Dkc1GoldenBananaSheet` in `runner/dkc1_ghost.c`). Its 16 turning frames
+narrow the picture with the cosine and mirror it for the far side. Nothing
+is drawn into the repository: a built-in mode's `hud.load_image` looks in
+`<user dir>/mods/<id>/` first, and only `golden_banana.png` falls back to
+the ROM.
 
 How a used-up object is detected: `$192B+record` holds the actor slot of
 a placed object, or 0 when it may spawn. Scrolling an object away clears
@@ -514,15 +531,17 @@ the mod loads, the function gets the saved value once.
 | `infinite-lives.lua` | Single-file mod that writes memory |
 | `moon-jump.lua` | Reading the controller and moving the player (`set_actor`) |
 | `night-mode` | Tinting the palette with `ppu` |
-| `dkc-golden` | A game mode: hold the golden banana the longest, alone or online (its `README.md`) |
 | `_template` | Starting template |
+
+DKC Golden Banana is not an example mod any more: it is built in (see
+"Game modes" in the `net` section; its rules are in
+`game_modes/dkc-golden/README.md`).
 
 **Mods shipped separately.** `skin-pack` (character skins drawn as the
 game's own sprites; L or L1 opens its menu), `dixie-kong` (Dixie Kong with
 her ponytail spin) and `arctic-jungle` (Jungle Hijinx drawn as a snow
 stage) are not in this repository, because their pictures come from other
-games and from real people. Neither is `dkc-golden`'s pre-rendered golden
-banana; without `golden_banana.png` the mod draws its own placeholder. The
+games and from real people. The
 scripts that made the art are in `tools/skin_builder/`,
 `tools/arctic_jungle/` and `tools/build_ghost_skins.py`; they need the
 source models, which are not included. Put a shared mod folder in

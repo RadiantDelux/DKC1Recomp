@@ -116,7 +116,7 @@ class ScrollingAndSlidingTests(unittest.TestCase):
         self.assertIn("const int fy = y0 + panel_h - 20 - kAboutLines * kDkc1ModFontHeight;",
                       MODS)
         self.assertIn("const int list_rows = (fy - 6 - y) / kRowH", MODS)
-        self.assertIn("const bool bar = s_mod_count > list_rows;", MODS)
+        self.assertIn("const bool bar = s_list_count > list_rows;", MODS)
         self.assertIn("DrawMarquee(label, lx, y, tx + list_w - lx, color, sel, s_mods, i);",
                       MODS)
         self.assertIn("WrapTextPaged(about, tx, fy, max_width, kAboutLines,", MODS)
@@ -210,8 +210,65 @@ PLATFORMS = {name: (RUNNER / name).read_text(encoding="utf-8")
 class OnlineGameModeTests(unittest.TestCase):
     def test_header_marks_game_modes_and_golden_banana_is_one(self):
         self.assertIn('m->game_mode = strstr(clean, "game mode") != NULL;', MODS)
-        golden = (ROOT / "mods" / "dkc-golden" / "main.lua").read_text(encoding="utf-8")
+        golden = (ROOT / "game_modes" / "dkc-golden" / "main.lua").read_text(encoding="utf-8")
         self.assertIn("-- online: game mode", golden.splitlines()[:20])
+
+    def test_golden_banana_is_built_in_not_a_folder_mod(self):
+        self.assertFalse((ROOT / "mods" / "dkc-golden" / "main.lua").exists())
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("cmake/embed_game_modes.cmake", cmake)
+        self.assertIn("dkc1_game_modes.h", cmake)
+        self.assertIn('#include "dkc1_game_modes.h"', MODS)
+        self.assertIn("if (IsGameModeId(id)) continue;", MODS)
+        load = function(MODS, "static bool ModLoad(Mod *m) {")
+        self.assertIn("luaL_loadbufferx(L, m->builtin, m->builtin_size", load)
+        self.assertIn("!s_mods[i].builtin", function(MODS, "static void SaveEnabledList(void) {"))
+
+    def test_embed_script_writes_every_mode_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "modes"
+            (src / "demo").mkdir(parents=True)
+            (src / "demo" / "main.lua").write_bytes(b"-- name: Demo\nprint(1)\n")
+            (src / "no-main").mkdir()
+            out = pathlib.Path(tmp) / "modes.h"
+            subprocess.run(["cmake", f"-DSRC={src}", f"-DOUT={out}", "-P",
+                            str(ROOT / "cmake" / "embed_game_modes.cmake")], check=True)
+            header = out.read_text(encoding="utf-8")
+        self.assertIn('{"demo", "main.lua", kGameModeFile0, 23}', header)
+        self.assertIn("kGameModeFileCount = 1", header)
+        self.assertNotIn("no-main", header)
+
+    def test_mods_page_lists_only_folder_mods(self):
+        page = MODS[MODS.index('    DrawHeading("MODS", tx, y, 20, 2);'):]
+        page = page[:page.index("const Mod *m = &s_mods[cur];")]
+        self.assertNotIn("s_mod_count", page)
+        self.assertIn("s_list_count", page)
+        self.assertIn(": s_menu.page == kPageMods ? s_list_count", MODS)
+
+    def test_choosing_a_mode_switches_and_joiners_follow_free_play(self):
+        use = function(MODS, "static void UseGameMode(Mod *want) {")
+        self.assertIn("s_mods[i].game_mode && s_mods[i].enabled && &s_mods[i] != want", use)
+        step = function(MODS, "static void OnlineStepMode(int step) {")
+        self.assertIn("if (Dkc1NetGetMode() == kDkc1NetOff) UseGameMode(OnlineModeMod());", step)
+        self.assertIn("NetAnnounceMode(); /* free play too", MODS)
+
+    def test_golden_banana_comes_from_the_rom_giant_banana(self):
+        ghost = (RUNNER / "dkc1_ghost.c").read_text(encoding="utf-8")
+        self.assertIn("kGiantBananaPose = 0x33c0c6", ghost)
+        self.assertIn("kGiantBananaPalette = 0x3c885a", ghost)
+        self.assertIn('!strcmp(name, "golden_banana.png")', MODS)
+        self.assertIn("Dkc1GoldenBananaSheet(&px, &w, &h)", MODS)
+        lua = (ROOT / "game_modes" / "dkc-golden" / "main.lua").read_text(encoding="utf-8")
+        self.assertIn("SPIN_N = (hud.image_size(SPIN)) // 8", lua)
+        self.assertFalse(list((ROOT / "game_modes").glob("*/*.png")))
+        asm = ROOT / "reference" / "disassembly" / "DKC1" / "Routine_Macros_DKC1.asm"
+        if not asm.is_file():
+            self.skipTest("reference disassembly not present")
+        text = asm.read_text(encoding="utf-8", errors="replace")
+        pose = text[text.index("DATA_F3C0C6:"):]
+        self.assertIn("GFX_GiantBanana_Pose.bin", pose[:400])
+        script = text[text.index("!Define_DKC1_NorSpr74_GiantBanana)"):]
+        self.assertIn("%DKC1_SSS_Op88(DATA_BC885A)", script[:500])
 
     def test_mode_line_is_hidden_and_only_taken_from_the_host(self):
         self.assertIn('static const char kModeLine[] = "#mode:";', MODS)
@@ -223,10 +280,10 @@ class OnlineGameModeTests(unittest.TestCase):
     def test_receiving_needs_a_local_game_mode_mod(self):
         body = function(MODS, "static void NetReceiveMode(")
         self.assertIn("m->game_mode", body)
-        self.assertIn("you do not have that mod", body)
+        self.assertIn("which this game does not have", body)
+        self.assertIn("UseGameMode(NULL);", body)
 
     def test_joiners_hear_the_mode_and_lua_can_read_it(self):
-        self.assertIn("if (s_net_game_mode[0]) NetAnnounceMode();", MODS)
         self.assertIn('{"mode", L_NetMode}', MODS)
         self.assertIn("kOnlineMode", MODS)
 

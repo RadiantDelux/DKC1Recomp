@@ -34,7 +34,10 @@ game from power-on, and the scene never touches your saves. Options covers graph
 control remapping and gameplay settings, and the same pages are in the
 in-game menu. Audio has separate "Music volume" and "Effects volume"
 sliders (see [music and effect volumes](docs/AUDIO_VOLUMES.md)), and Gameplay
-has "On-screen messages" (Normal, Compact or Off) for notices and chat. "Start menu at launch" under Gameplay turns it off. If you
+has "On-screen messages" (Normal, Compact or Off) for notices and chat.
+The Online page's "Game mode" row starts **DKC Golden Banana**, a built-in
+mode (hold the golden banana the longest, alone or online; see
+[its rules](game_modes/dkc-golden/README.md)). "Start menu at launch" under Gameplay turns it off. If you
 place your own Donkey Kong 64 (USA) ROM next to the DKC ROM, the menus use its
 wood textures, and its dancing menu font for the title and headings; without
 it they use a free look-alike set (a 16-bit font drawn from Freckle Face and

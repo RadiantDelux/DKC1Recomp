@@ -159,9 +159,20 @@ if(DKC1_LUA_MODS)
         message(STATUS "DKC1 Lua mods: bundled Lua 5.5.1")
     endif()
 endif()
+# Built-in game modes (game_modes/<id>/main.lua plus its pictures) are
+# compiled into the executable; see docs/LUA_MODS.md "Game modes".
+file(GLOB DKC1_GAME_MODE_FILES CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/game_modes/*/*.lua
+    ${CMAKE_CURRENT_SOURCE_DIR}/game_modes/*/*.png)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dkc1_game_modes.h
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/game_modes
+        -DOUT=${CMAKE_CURRENT_BINARY_DIR}/dkc1_game_modes.h
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_game_modes.cmake
+    DEPENDS cmake/embed_game_modes.cmake ${DKC1_GAME_MODE_FILES} VERBATIM)
 function(dkc1_enable_lua_mods target)
     if(DKC1_LUA_MODS)
         target_sources(${target} PRIVATE runner/dkc1_mods.c runner/dkc1_mods_vorbis.c
+            ${CMAKE_CURRENT_BINARY_DIR}/dkc1_game_modes.h
             runner/dkc1_spawn.c runner/dkc1_net.c runner/dkc1_coop_world.c runner/dkc1_ghost.c
             runner/dkc1_game_font.c runner/dkc1_dk64_assets.c
             runner/dkc1_menu_art.c)
@@ -169,7 +180,7 @@ function(dkc1_enable_lua_mods target)
             target_link_libraries(${target} PRIVATE ws2_32)
         endif()
         target_include_directories(${target} PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb)
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_BINARY_DIR})
         target_compile_definitions(${target} PRIVATE DKC1_HAVE_LUA=1)
         target_link_libraries(${target} PRIVATE ${DKC1_LUA_LIBRARY})
     endif()

@@ -1632,30 +1632,34 @@ local function build_banana()
   return rows
 end
 
-local SPIN = nil              -- the pre-rendered golden banana (golden_banana.png): 16 turning frames of 36 x 36
+local SPIN = nil              -- the golden banana sheet: 16 turning frames, 8 per row (built in: the game's giant banana in gold)
+local SPIN_N = 36             -- one frame's size, read from the sheet
 local function draw_banana(x, y, t)
   if SPIN == nil then
     local ok, id = pcall(hud.load_image, "golden_banana.png")
     SPIN = ok and id or false
+    if SPIN then SPIN_N = (hud.image_size(SPIN)) // 8 end
   end
   local ok, sx, sy = pcall(to_screen, x, y + 8)
   if not ok or not sx then return end
   local bob = math.floor(math.sin(t / 14) * 3)
   if SPIN then
     local f = (t // 5) % 16
-    local ox, oy = sx - 18, sy - 27 - bob
+    local n = SPIN_N
+    local ox, oy = sx - n // 2, sy - (n * 3) // 4 - bob
     local a = 45 + math.floor(25 * math.sin(t / 10))
-    hud.rect(ox + 3, oy + 2, 30, 34, hud.rgba(255, 220, 60, a // 2))   -- a golden glow
-    hud.rect(ox + 8, oy + 6, 20, 26, hud.rgba(255, 230, 90, a // 2))
+    local g = n // 12                                                    -- glow inset
+    hud.rect(ox + g, oy + g // 2, n - 2 * g, n - g // 2, hud.rgba(255, 220, 60, a // 2))   -- a golden glow
+    hud.rect(ox + 2 * g + g // 2, oy + g + g // 2, n - 5 * g, n - 3 * g, hud.rgba(255, 230, 90, a // 2))
     for k = 0, 2 do                                                      -- twinkling sparkles
       local ph = (t // 4 + k * 5) % 15
       if ph < 4 then
-        local px, py = ox + 4 + (k * 13) % 28, oy + 4 + (k * 17) % 26
+        local px, py = ox + 4 + (k * 13) % (n - 8), oy + 4 + (k * 17) % (n - 10)
         local c = hud.rgba(255, 255, 210, 255)
         hud.rect(px - 1, py, 3, 1, c); hud.rect(px, py - 1, 1, 3, c)
       end
     end
-    hud.image_part(SPIN, (f % 8) * 36, (f // 8) * 36, 36, 36, ox, oy, 1, false, 255)
+    hud.image_part(SPIN, (f % 8) * n, (f // 8) * n, n, n, ox, oy, 1, false, 255)
     return
   end
   BANANA = BANANA or build_banana()                                     -- the old blue placeholder as a fallback

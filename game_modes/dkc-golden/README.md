@@ -1,9 +1,8 @@
 # DKC Golden Banana (v3.3)
 
-Install: copy the `dkc-golden` folder into your game's `mods` folder (other game-mode mods off).
+Built into the game: on the in-game menu's Online page, set "Game mode" to DKC Golden Banana (Left/Right). Offline it starts at once; host with it and everyone who joins plays it too, with nothing to install. The golden banana is the game's own giant banana (sprite $74), recoloured gold from your ROM.
 Load a save file; the menu appears on the map (Up/Down, Left/Right, A on START): level, 3-10 minutes, 3-10 lives or Unlimited.
 Your Kong: pick Donkey Kong or Diddy Kong in the menu before each round (online every player picks his own with Left/Right). He is fixed until the round is over.
-Online from the game's menu: on the Online page set "Game mode" to DKC Golden Banana and host; everyone who joins and has this mod gets it turned on. Players without it see a message instead. The golden banana picture is not shipped: without golden_banana.png the mod draws its own banana.
 Online: type /gb join (no address = the Dreamcast server), /gb name <name> to set your name. The first player in is the host: only the host sets the level, time and lives (others see his settings) and presses START, and the round then starts for everybody. Up to 16 players.
 
 Round
