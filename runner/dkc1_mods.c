@@ -4021,13 +4021,21 @@ static void DrawLauncherMain(void) {
   }
   int ids[kMainCount];
   const int n = MainItems(ids);
-  const char *names[kMainCount] = {"Play", "Options", "Mods", "Online",
-                                   "RetroAchievements", "", "", "Quit"};
+  /* By name, so a new entry in the enum cannot shift them (an unnamed one
+   * reads as "" here, never NULL). */
+  const char *names[kMainCount] = {
+      [kMainContinue] = "Play", [kMainOptions] = "Options", [kMainMods] = "Mods",
+      [kMainOnline] = "Online", [kMainRa] = "RetroAchievements", [kMainQuit] = "Quit"};
   /* The rows use DK64's font too (capitals only, as in its menus), the
    * chosen one in full colour with its letters dancing; the outlined game
    * font stays as the fallback without the DK64 ROM. */
-  const char *dk[kMainCount] = {"PLAY", "OPTIONS", "MODS", "ONLINE",
-                                "RETROACHIEVEMENTS", "", "", "QUIT"};
+  const char *dk[kMainCount] = {
+      [kMainContinue] = "PLAY", [kMainOptions] = "OPTIONS", [kMainMods] = "MODS",
+      [kMainOnline] = "ONLINE", [kMainRa] = "RETROACHIEVEMENTS", [kMainQuit] = "QUIT"};
+  for (int i = 0; i < kMainCount; i++) {
+    if (!names[i]) names[i] = "";
+    if (!dk[i]) dk[i] = "";
+  }
   bool use_dk = true;
   for (int i = 0; i < n; i++) use_dk = use_dk && DkTextUsable(dk[ids[i]]);
   const int dk_h = 12;
@@ -4102,11 +4110,12 @@ static void DrawMenu(void) {
     else if (net == kDkc1NetConnecting) snprintf(online_label, sizeof online_label, "Online (connecting)");
     else snprintf(online_label, sizeof online_label, "Online (%d player%s%s)", players,
                   players == 1 ? "" : "s", Dkc1NetShared() ? ", shared" : "");
-    const char *names[kMainCount] = {"Continue", "Options", mods_label,
-                                     online_label, "RetroAchievements",
-                                     s_menu.reset_armed ? "Reset Game? A again: yes"
-                                                        : "Reset Game",
-                                     "Reload mods", "Open mods folder", "Quit"};
+    const char *names[kMainCount] = {
+        [kMainContinue] = "Continue", [kMainOptions] = "Options", [kMainMods] = mods_label,
+        [kMainOnline] = online_label, [kMainRa] = "RetroAchievements",
+        [kMainReset] = s_menu.reset_armed ? "Reset Game? A again: yes" : "Reset Game",
+        [kMainReload] = "Reload mods", [kMainFolder] = "Open mods folder",
+        [kMainQuit] = "Quit"};
     int ids[kMainCount];
     const int n = MainItems(ids);
     for (int i = 0; i < n; i++) {

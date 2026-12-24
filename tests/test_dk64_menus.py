@@ -158,9 +158,10 @@ class TitleSceneTests(unittest.TestCase):
         mods = (RUNNER / "dkc1_mods.c").read_text(encoding="utf-8")
         main = mods[mods.index("static void DrawLauncherMain(void) {"):]
         main = main[:main.index("\n}\n")]
-        self.assertIn('"PLAY", "OPTIONS", "MODS", "ONLINE",\n'
-                      '                                "RETROACHIEVEMENTS", "", "", "QUIT"',
-                      main)
+        for entry in ('[kMainContinue] = "PLAY"', '[kMainOptions] = "OPTIONS"',
+                      '[kMainMods] = "MODS"', '[kMainOnline] = "ONLINE"',
+                      '[kMainRa] = "RETROACHIEVEMENTS"', '[kMainQuit] = "QUIT"'):
+            self.assertIn(entry, main)
         self.assertIn("DrawDkTextShaded(dk[ids[i]], lx, y - 1, dk_h, sel ? 1 : 0, "
                       "sel ? 256 : 170);", main)
         self.assertIn('const char *dk_foot = "A OR ENTER: SELECT";', main)

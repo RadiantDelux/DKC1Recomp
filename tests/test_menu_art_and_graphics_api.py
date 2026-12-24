@@ -119,6 +119,15 @@ class ResetGameTests(unittest.TestCase):
         self.assertIn('"Reset Game? A again: yes"', MODS)
         self.assertIn("mods.reset_game = ResetFromMenu;", HOST)
 
+    def test_menu_name_tables_are_keyed_by_entry(self):
+        # Adding kMainReset once shifted positional tables: the start menu
+        # read a NULL name for Quit and crashed on every launch.
+        for table in re.findall(r"const char \*(?:names|dk)\[kMainCount\] = \{(.*?)\};",
+                                MODS, re.S):
+            self.assertIn("[kMainQuit] =", table)
+            self.assertNotRegex(table.split("=", 1)[0], r'"')
+        self.assertIn('if (!dk[i]) dk[i] = "";', MODS)
+
     def test_menu_reset_runs_outside_menu_input_and_keeps_saves(self):
         loop = HOST[HOST.index("  while (s_running) {"):]
         self.assertTrue(loop.startswith("  while (s_running) {\n    if (s_reset_requested) {"))
