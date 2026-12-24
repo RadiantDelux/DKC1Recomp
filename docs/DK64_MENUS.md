@@ -59,15 +59,16 @@ characters. If the split does not give exactly 59 glyphs, the load fails and
 the menus keep the plain look.
 
 Lower-case letters draw as capitals. A heading with a character the font
-lacks (such as "/") falls back to the outlined game font, as does every
-heading when no DK64 ROM is loaded. On a 4:3 frame the title shrinks to fit
+lacks (such as "/" in DK64's) falls back to the outlined game font. On a
+4:3 frame the title shrinks to fit
 the width. The start menu's entries are drawn 12 pixels tall, 17 pixels
 apart: the chosen one in full colour with its letters dancing by a pixel,
 the others at two thirds brightness, and the panel widens to fit the
 longest (RETROACHIEVEMENTS). Its footer reads "A OR ENTER: SELECT" at 9
-pixels, because the font has no slash. Without the DK64 ROM the entries,
-the 15-pixel rows, the 150-pixel panel and "A/Enter: select" stay in the
-game font. Body text and the rows of the other pages keep the game font,
+pixels, because DK64's font has no slash. With `DKC1_MENU_ART=0` and no
+DK64 ROM, the entries, the 15-pixel rows, the 150-pixel panel and
+"A/Enter: select" stay in the game font. Body text and the rows of the
+other pages keep the game font,
 because the long labels and values there do not fit at a readable size.
 
 This applies to every page, both in the start menu and in game, and to the
@@ -89,14 +90,52 @@ RetroAchievements unlock popup.
 folder, and next to the executable. `DKC1_DK64_ROM=<path>` names it directly,
 and `DKC1_DK64_ROM=0` turns the textures off.
 
-**Fallback.** Without a ROM, or with a wrong one, the menus keep the plain
-translucent panels and a `>` pointer, and the start menu uses a dark brown
-gradient.
+**Fallback: free menu art.** Without a ROM, or with a wrong one, the menus
+use a free set built into the executable (`runner/dkc1_menu_art.c`, data in
+`runner/dkc1_menu_art_data.h`, made by `tools/build_menu_art.py`). It has
+the same shapes as the DK64 lookups, so every page above draws either one:
+
+- **Font:** the "Slamma menu font", drawn from Freckle Face (Astigmatic,
+  SIL OFL 1.1, `third_party/fonts/freckle-face/`). Chosen out of 33 free
+  cartoon fonts as the closest to DK64's. Each glyph is baked like DK64's
+  strips: 24 pixels tall (capitals 18), RGBA5551 colour, 1-bit alpha, no
+  smoothing, DK64's orange-yellow-lime gradient and a 2-pixel dark brown
+  outline. It has 49 glyphs: A-Z, 0-9 and `, . : ! - ' ? % & / ( ) +`.
+- **Backdrop:** ambientCG Planks019 (CC0), turned upright, tinted orange and
+  crossed by four drawn metal straps with rivets, 320x240 RGBA5551.
+- **Panels:** ambientCG WoodFloor043 (CC0) as the 32x64 plank tile, which
+  the panel darkens as it does DK64's.
+- **Pointer:** one drawn arrow frame in the font's gradient (DK64 has 11).
+
+The sources and licences are in `third_party/menu-art/README.md` and
+`THIRD_PARTY_NOTICES.md`. `python3 tools/build_menu_art.py
+runner/dkc1_menu_art_data.h` rebuilds the data byte for byte.
+`DKC1_MENU_ART=0` turns the set off: then the menus keep the plain
+translucent panels, a `>` pointer and a dark brown gradient.
 
 **ROM layout.** The pointer table sits at `$101C50`: 32 table offsets, then
 32 entry counts. Entries are offsets relative to `$101C50`; bit 31 marks a
 copy of another entry. Each asset is a gzip stream of raw texels, and these
 are RGBA5551 big-endian.
+
+## Page layout in 16:9 and 4:3 (2026-12-23)
+
+Every page was captured at 342x224 and 256x224 with both art sets
+(`build/repros/menupages2/`). Fixed:
+
+- **RetroAchievements, logged in:** the player line ("name (points)") was
+  drawn at the right of the heading's row, over "RETROACHIEVEMENTS" in both
+  widths, and in 4:3 it ran past the panel. It now sits beside the heading
+  only when both fit, else on its own row below, cut to the panel. The
+  footer drops "Up/Down: scroll" when it does not fit. Checked logged in to
+  a local mock server (`DKC1_RA_HOST`, a stored mock token).
+- **Online:** the shared-world note and the 16-player note stopped
+  mid-sentence in 4:3; they now take a third line.
+- **Mods:** the description stopped at "Author:"; it now takes up to five
+  lines, rising above the footer but never into the list.
+
+`WrapText` returns the lines it used (and counts without drawing with
+`kWrapCount`), so the pages move the next row down by what was drawn.
 
 ## Live scene behind the start menu
 

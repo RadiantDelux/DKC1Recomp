@@ -488,6 +488,14 @@ states after 1500 frames. Switches, all default-off:
   `.v64` or a `.zip`) whose textures dress the menus; `DKC1_DK64_ROM=0` keeps
   the plain look. Without it the ROM is looked for next to the DKC ROM, in
   the user folder and next to the executable. See `docs/DK64_MENUS.md`.
+- `DKC1_MENU_ART=0` turns off the free menu art (Slamma menu font from
+  Freckle Face, CC0 wood) used when no DK64 ROM is loaded; the menus then
+  keep the plain look. `tools/build_menu_art.py OUT.h` rebuilds
+  `runner/dkc1_menu_art_data.h` from `third_party/fonts/` and
+  `third_party/menu-art/`.
+- `DKC1_GRAPHICS_API=auto|opengl33|d3d11|d3d12|d3d9|opengl|gles2|metal|software`
+  overrides the saved Graphics API for one run; the log prints
+  `[video] graphics API: <name>`. See `docs/GRAPHICS_API.md`.
 - `DKC1_TITLE_SCENE=0` keeps the start menu on its static backdrop instead
   of the live scene (Donkey and Diddy playing their credits routine in a random enemy-free level,
   run

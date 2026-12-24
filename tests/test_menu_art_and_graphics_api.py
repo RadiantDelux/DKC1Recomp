@@ -1,0 +1,151 @@
+"""Free menu art (no DK64 ROM), menu page layout and the graphics API selector.
+
+docs/DK64_MENUS.md ("Fallback: free menu art", "Page layout in 16:9 and
+4:3") and docs/GRAPHICS_API.md.
+"""
+import io
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+RUNNER = ROOT / "runner"
+MODS = (RUNNER / "dkc1_mods.c").read_text(encoding="utf-8")
+HOST = (RUNNER / "sdl_host.c").read_text(encoding="utf-8")
+ART = (RUNNER / "dkc1_menu_art.c").read_text(encoding="utf-8")
+DATA = (RUNNER / "dkc1_menu_art_data.h").read_text(encoding="utf-8")
+
+
+def function(source, signature):
+    body = source[source.index(signature):]
+    return body[:body.index("\n}\n")]
+
+
+class FreeMenuArtTests(unittest.TestCase):
+    def test_licences_and_sources_are_in_the_repository(self):
+        font = ROOT / "third_party" / "fonts" / "freckle-face"
+        self.assertTrue((font / "FreckleFace-Regular.ttf").is_file())
+        ofl = (font / "OFL.txt").read_text(encoding="utf-8")
+        self.assertIn("Reserved Font Name 'Freckle Face'", ofl)
+        art = ROOT / "third_party" / "menu-art"
+        readme = (art / "README.md").read_text(encoding="utf-8")
+        self.assertIn("CC0", readme)
+        for name in ("Planks019_1K-JPG_Color.jpg", "WoodFloor043_1K-JPG_Color.jpg"):
+            self.assertTrue((art / name).is_file())
+            self.assertIn(name, readme)
+        notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        self.assertIn("Slamma menu font", notices)
+        # The derived font must not use the Reserved Font Name as its name.
+        self.assertIn("the Slamma menu font, a Modified Version of Freckle Face",
+                      DATA)
+
+    def test_data_holds_a_glyph_strip_and_the_textures(self):
+        self.assertIn("enum { kMenuArtFontHeight = 24 };", DATA)
+        glyphs = re.findall(r"\{'(.|\\')', (\d+), (\d+)\},", DATA)
+        chars = "".join(c if c != "\\'" else "'" for c, _, _ in glyphs)
+        self.assertEqual(chars, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789,.:!-'?%&/()+")
+        for name in ("Wood", "Plank", "Arrow"):
+            self.assertIn(f"static const unsigned char kMenuArt{name}Png[", DATA)
+            self.assertIn(f"MENU_ART_TEXTURE({name})", DATA)
+
+    def test_glyphs_are_16_bit_with_1_bit_alpha(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        block = DATA[DATA.index("kMenuArtFontPng["):]
+        block = block[block.index("{") + 1:block.index("};")]
+        png = bytes(int(v, 16) for v in re.findall(r"0x([0-9a-f]{2})", block))
+        strip = Image.open(io.BytesIO(png)).convert("RGBA")
+        self.assertEqual(strip.height, 24)
+        alphas = {a for _, _, _, a in strip.getdata()}
+        self.assertLessEqual(alphas, {0, 255})
+        for r, g, b, a in strip.getdata():
+            if a:  # RGB555 expanded: the low 3 bits repeat the high bits
+                for v in (r, g, b):
+                    self.assertEqual(v & 7, v >> 5)
+
+    def test_build_is_reproducible(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "art.h"
+            subprocess.run([sys.executable, str(ROOT / "tools" / "build_menu_art.py"),
+                            str(out)], check=True, capture_output=True)
+            self.assertEqual(out.read_text(encoding="utf-8"), DATA)
+
+    def test_menus_prefer_dk64_then_the_free_set(self):
+        self.assertIn("const Dkc1Dk64Texture *t = Dkc1Dk64Get(id);\n"
+                      "  return t ? t : Dkc1MenuArtGet(id);", MODS)
+        self.assertIn("return Dkc1Dk64Ready() ? Dkc1Dk64FontGlyph(c) : "
+                      "Dkc1MenuArtGlyph(c);", MODS)
+        usable = function(MODS, "static bool DkTextUsable(const char *text) {")
+        self.assertNotIn("Dkc1Dk64Ready", usable)
+        for use in ("MenuTex(kDk64TexPlank)", "MenuTex(kDk64TexWood)",
+                    "MenuTex(kDk64TexArrowFirst"):
+            self.assertIn(use, MODS)
+        self.assertIn('getenv("DKC1_MENU_ART")', ART)
+        self.assertIn("runner/dkc1_menu_art.c",
+                      (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"))
+
+
+class MenuLayoutTests(unittest.TestCase):
+    def test_player_line_never_covers_the_heading(self):
+        page = function(MODS, "static void DrawRaPage(void) {")
+        self.assertIn("if (heading_w + 10 + uw <= max_width) {", page)
+        self.assertIn("line[FitText(line, max_width)] = 0;", page)
+        self.assertNotIn("max_width - 110", page)
+
+    def test_long_texts_take_the_lines_they_need(self):
+        self.assertIn("static int WrapText(const char *text, int x, int y, "
+                      "int max_width,", MODS)
+        online = function(MODS, "static void DrawOnlinePage(void) {")
+        self.assertIn('"by everyone in the game.", tx + 10, y, max_width - 10, 3, '
+                      'kMenuDim);', online)
+        self.assertIn("int lines = WrapText(about, 0, 0, max_width, 5, kWrapCount);",
+                      MODS)
+
+
+class GraphicsApiTests(unittest.TestCase):
+    def test_saved_numbers_keep_their_order(self):
+        header = (RUNNER / "desktop_graphics.h").read_text(encoding="utf-8")
+        self.assertIn("enum { kDkc1ApiAuto, kDkc1ApiOpenGl33, kDkc1ApiDirect3D11, "
+                      "kDkc1ApiDirect3D12,\n       kDkc1ApiDirect3D9, kDkc1ApiOpenGl21, "
+                      "kDkc1ApiOpenGles2, kDkc1ApiMetal,\n       kDkc1ApiSoftware, "
+                      "kDkc1ApiCount };", header)
+        for platform in ("linux_platform.c", "macos_pause_menu.m"):
+            self.assertIn("graphics_api", (RUNNER / platform).read_text(encoding="utf-8"))
+        win = (RUNNER / "windows_platform.c").read_text(encoding="utf-8")
+        self.assertIn('"Auto|OpenGL 3.3|Direct3D 11|Direct3D 12|Direct3D 9|'
+                      'OpenGL 2.1|-|-|Software"', win)
+
+    def test_sdl_driver_names(self):
+        for api, driver in (("Direct3D11", "direct3d11"), ("Direct3D12", "direct3d12"),
+                            ("Direct3D9", "direct3d"), ("OpenGl21", "opengl"),
+                            ("OpenGles2", "opengles2"), ("Metal", "metal"),
+                            ("Software", "software")):
+            self.assertRegex(HOST, rf'\[kDkc1Api{api}\] = \{{"[^"]+", "{driver}",')
+
+    def test_no_api_choice_can_stop_the_game_from_opening(self):
+        init = function(HOST, "static bool InitVideo(void) {")
+        # Windows no longer returns the OpenGL 3.3 result directly.
+        self.assertNotIn("return s_gl_presenter;", init)
+        self.assertIn('fprintf(stderr, "[video] %s is not available here; using auto\\n"',
+                      init)
+        self.assertIn('s_renderer = CreateSdlRenderer("software", '
+                      'SDL_RENDERER_SOFTWARE);', init)
+        self.assertIn('"direct3d11", "direct3d", "opengl",', init)
+
+    def test_menu_offers_only_what_this_machine_has(self):
+        self.assertIn('"Graphics API (restart)", s_api_choices};', HOST)
+        self.assertIn("if (!ApiAvailable(api)) continue;", HOST)
+        self.assertIn("if (api == kDkc1ApiOpenGles2) return false;", HOST)
+
+
+if __name__ == "__main__":
+    unittest.main()

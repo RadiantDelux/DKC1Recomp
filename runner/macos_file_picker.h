@@ -55,6 +55,7 @@ enum Dkc1MacMenuCommand {
   kDkc1MacMenuDisplayLottes,
   kDkc1MacMenuDisplayHyllian,
   kDkc1MacMenuRetroAchievements,
+  kDkc1MacMenuResetGame,
   kDkc1MacMenuCommandCount
 };
 

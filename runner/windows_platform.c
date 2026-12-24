@@ -54,7 +54,8 @@ static const Field fields[]={
  F(aspect,"Aspect ratio","4:3|-|16:9",0,2,3),
  F(audio_enabled,"Audio","Muted|Enabled",0,1,3),F(volume,"Volume",NULL,0,100,3),
  F(state_slot,"Save-state slot","Slot 1|Slot 2|Slot 3|Slot 4|Slot 5",0,4,3),F(aquatic_fixes,"Wall extrapolation (restart)","Off|Experimental opt-in",0,1,3),
- F(launcher,"Start menu at launch","Off|On",0,1,3),F(partner_celebration,"Partner celebration","Off|On",0,1,3)
+ F(launcher,"Start menu at launch","Off|On",0,1,3),F(partner_celebration,"Partner celebration","Off|On",0,1,3),
+ F(graphics_api,"Graphics API (restart)","Auto|OpenGL 3.3|Direct3D 11|Direct3D 12|Direct3D 9|OpenGL 2.1|-|-|Software",0,8,3)
 };
 #undef F
 static void ConfigPath(void){
@@ -218,6 +219,7 @@ void Dkc1MacInstallMenu(void){
  Add(mods,kDkc1MacMenuToggleDixie,L"&Dixie Kong Country");
  Add(mods,kDkc1MacMenuRetroAchievements,L"&RetroAchievements...");
  Add(music,kDkc1MacMenuChooseMusicPack,L"Choose &MSU-1 music pack...");Add(music,kDkc1MacMenuDisableMusicPack,L"&Disable replacement music");
+ Add(s_menu,kDkc1MacMenuResetGame,L"&Reset Game"); /* a button on the bar itself */
  ThemeMenu(s_menu,1);SetMenu(s_window,s_menu);DrawMenuBar(s_window);
 }
 static void Check(int id,int checked){CheckMenuItem(s_menu,id,MF_BYCOMMAND|(checked?MF_CHECKED:MF_UNCHECKED));}
@@ -381,7 +383,7 @@ int Dkc1WindowsPlatformTest(const char *directory){
  if(memcmp(&controls,&loaded,sizeof controls))return 4;
  SDL_Window *window=SDL_CreateWindow("Synthetic menu test",0,0,400,300,SDL_WINDOW_HIDDEN);
  if(!window)return 5;Dkc1WindowsAttach(window);Dkc1MacInstallMenu();
- if(GetMenuItemCount(s_menu)!=4)return 6;
+ if(GetMenuItemCount(s_menu)!=5||GetMenuItemID(s_menu,4)!=kDkc1MacMenuResetGame)return 6;
  if(!Dkc1WindowsSavedHaptics())return 15;
  for(int enabled=0;enabled<2;enabled++){
   Dkc1WindowsSetHaptics(enabled);if(Dkc1WindowsSavedHaptics()!=enabled)return 16;
@@ -408,7 +410,7 @@ int Dkc1WindowsPlatformTest(const char *directory){
  Dkc1WindowsShowMenuBar(1);if(!Dkc1WindowsMenuBarVisible()||GetMenu(s_window)!=s_menu)return 12;
  if(!(GetMenuState(s_menu,kDkc1MacMenuFullscreen,MF_BYCOMMAND)&MF_CHECKED)||!(GetMenuState(s_menu,kDkc1MacMenuAspect16x9,MF_BYCOMMAND)&MF_CHECKED))return 13;
  Dkc1WindowsDetach();SDL_DestroyWindow(window);
- printf("WINDOWS_PLATFORM_PASS: %d graphics fields at min/mid/max, controls roundtrip, four dark menus, scaler/color/aspect checkmarks, fullscreen menu bar detach/restore\n",(int)(sizeof fields/sizeof *fields));return 0;
+ printf("WINDOWS_PLATFORM_PASS: %d graphics fields at min/mid/max, controls roundtrip, four dark menus, reset button, scaler/color/aspect checkmarks, fullscreen menu bar detach/restore\n",(int)(sizeof fields/sizeof *fields));return 0;
 }
 
 /* Mac display-link entry points are not selected on Windows. */

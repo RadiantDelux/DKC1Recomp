@@ -111,7 +111,7 @@ static const Field fields[] = {
     F(crt.mask), F(crt.mask_strength), F(crt.glow), F(crt.halation),
     F(crt.curvature), F(window_scale), F(fullscreen), F(aspect), F(edge),
     F(audio_enabled), F(volume), F(state_slot), F(aquatic_fixes), F(launcher),
-    F(partner_celebration)};
+    F(partner_celebration), F(graphics_api)};
 #undef F
 
 void Dkc1MacSaveGraphics(const Dkc1GraphicsSettings *s) {

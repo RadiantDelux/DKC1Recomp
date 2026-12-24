@@ -1094,7 +1094,100 @@ static void ApplyWindowedSize(void) {
                     kDkc1VideoHeight * s_graphics.window_scale);
 }
 
+/* ---- Graphics API (kDkc1Api*, docs/GRAPHICS_API.md) ----------------------- */
+
+static const struct {
+  const char *label;
+  const char *sdl_driver; /* SDL_HINT_RENDER_DRIVER value; NULL: a presenter */
+  const char *env;        /* DKC1_GRAPHICS_API name */
+} kApis[kDkc1ApiCount] = {
+    [kDkc1ApiAuto] = {"Auto", NULL, "auto"},
+    [kDkc1ApiOpenGl33] = {"OpenGL 3.3", NULL, "opengl33"},
+    [kDkc1ApiDirect3D11] = {"Direct3D 11", "direct3d11", "d3d11"},
+    [kDkc1ApiDirect3D12] = {"Direct3D 12", "direct3d12", "d3d12"},
+    [kDkc1ApiDirect3D9] = {"Direct3D 9", "direct3d", "d3d9"},
+    [kDkc1ApiOpenGl21] = {"OpenGL 2.1", "opengl", "opengl"},
+    [kDkc1ApiOpenGles2] = {"OpenGL ES 2", "opengles2", "gles2"},
+    [kDkc1ApiMetal] = {"Metal", "metal", "metal"},
+    [kDkc1ApiSoftware] = {"Software", "software", "software"},
+};
+static int s_active_api = kDkc1ApiAuto; /* what this run ended up using */
+
+static bool SdlHasRenderDriver(const char *name) {
+  const int count = SDL_GetNumRenderDrivers();
+  for (int i = 0; i < count; i++) {
+    SDL_RendererInfo info;
+    if (SDL_GetRenderDriverInfo(i, &info) == 0 && info.name &&
+        strcmp(info.name, name) == 0)
+      return true;
+  }
+  return false;
+}
+
+/* Offered on this machine: the presenter this platform has, and every SDL
+ * renderer compiled into this SDL build. */
+static bool ApiAvailable(int api) {
+  if (api == kDkc1ApiAuto) return true;
+  if (api == kDkc1ApiOpenGl33) {
+#if defined(_WIN32) || defined(__linux__)
+    return true;
+#else
+    return false;
+#endif
+  }
+#ifdef _WIN32
+  /* SDL's OpenGL ES 2 renderer needs ANGLE's DLLs on Windows; not shipped. */
+  if (api == kDkc1ApiOpenGles2) return false;
+#endif
+  return api > kDkc1ApiAuto && api < kDkc1ApiCount && kApis[api].sdl_driver &&
+         SdlHasRenderDriver(kApis[api].sdl_driver);
+}
+
+/* DKC1_GRAPHICS_API=name overrides the saved choice for this run. */
+static int RequestedApi(void) {
+  const char *env = getenv("DKC1_GRAPHICS_API");
+  if (env && *env) {
+    for (int i = 0; i < kDkc1ApiCount; i++)
+      if (SDL_strcasecmp(env, kApis[i].env) == 0) return i;
+    fprintf(stderr, "[video] unknown DKC1_GRAPHICS_API=%s; using auto\n", env);
+    return kDkc1ApiAuto;
+  }
+  return s_graphics.graphics_api;
+}
+
+/* One SDL renderer with the given driver (NULL: SDL's own choice). */
+static SDL_Renderer *CreateSdlRenderer(const char *driver, Uint32 flags) {
+  SDL_SetHint(SDL_HINT_RENDER_DRIVER, driver ? driver : "");
+  SDL_Renderer *r = SDL_CreateRenderer(s_window, -1, flags);
+  if (!r && (flags & SDL_RENDERER_PRESENTVSYNC)) {
+    fprintf(stderr, "warning: %s vsync unavailable: %s\n",
+            driver ? driver : "renderer", SDL_GetError());
+    r = SDL_CreateRenderer(s_window, -1, flags & ~(Uint32)SDL_RENDERER_PRESENTVSYNC);
+  }
+  return r;
+}
+
+static int ApiOfRenderer(SDL_Renderer *r) {
+  SDL_RendererInfo info;
+  if (SDL_GetRendererInfo(r, &info) != 0 || !info.name) return kDkc1ApiAuto;
+  for (int i = 0; i < kDkc1ApiCount; i++)
+    if (kApis[i].sdl_driver && strcmp(kApis[i].sdl_driver, info.name) == 0) return i;
+  return kDkc1ApiAuto;
+}
+
 static bool InitVideo(void) {
+  const int api = RequestedApi();
+  if (api != kDkc1ApiAuto && !ApiAvailable(api))
+    fprintf(stderr, "[video] %s is not available here; using auto\n", kApis[api].label);
+  const int want = ApiAvailable(api) ? api : kDkc1ApiAuto;
+  /* The OpenGL 3.3 presenter needs an OpenGL window; SDL's renderers make
+   * the window they need themselves. */
+  const bool want_gl33 = (want == kDkc1ApiAuto || want == kDkc1ApiOpenGl33)
+#ifdef __linux__
+                         && !EnvironmentEnabled("DKC1_SDL_RENDERER")
+#endif
+      ;
+  (void)want_gl33;
   const int window_width = PresentationWidth() * s_graphics.window_scale;
   const int window_height = kDkc1VideoHeight * s_graphics.window_scale;
   s_window = SDL_CreateWindow(
@@ -1102,24 +1195,27 @@ static bool InitVideo(void) {
       window_width, window_height,
       SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE
 #ifdef _WIN32
-      | SDL_WINDOW_OPENGL
+      | (want_gl33 ? SDL_WINDOW_OPENGL : 0)
       | (EnvironmentEnabled("DKC1_SMOKE_TEST_HIDDEN") ? SDL_WINDOW_HIDDEN : 0)
 #elif defined(__linux__)
-      | (EnvironmentEnabled("DKC1_SDL_RENDERER") ? 0 : SDL_WINDOW_OPENGL)
+      | (want_gl33 ? SDL_WINDOW_OPENGL : 0)
 #endif
       );
   if (!s_window)
     return false;
 #ifdef _WIN32
   Dkc1WindowsAttach(s_window);
-  s_gl_presenter = Dkc1WindowsGraphicsInit(s_window);
-  return s_gl_presenter;
-#elif defined(__linux__)
-  if (!EnvironmentEnabled("DKC1_SDL_RENDERER")) {
+#endif
+#if defined(_WIN32) || defined(__linux__)
+  if (want_gl33) {
     if (Dkc1WindowsGraphicsInit(s_window)) {
       s_gl_presenter = 1;
+      s_active_api = kDkc1ApiOpenGl33;
+      fprintf(stderr, "[video] graphics API: OpenGL 3.3\n");
       return true;
     }
+    /* Old or basic graphics (no OpenGL 3.3): fall back to SDL's renderers,
+     * without the CRT and reconstruct filters, instead of failing. */
     fprintf(stderr, "[gl-graphics] OpenGL 3.3 presenter unavailable; using "
                     "SDL_Renderer without CRT filters\n");
   }
@@ -1135,16 +1231,39 @@ static bool InitVideo(void) {
   const Uint32 renderer_flags =
       SDL_RENDERER_ACCELERATED |
       (request_vsync ? SDL_RENDERER_PRESENTVSYNC : 0);
-  s_renderer = SDL_CreateRenderer(s_window, -1, renderer_flags);
-  if (!s_renderer && request_vsync) {
-    fprintf(stderr, "warning: accelerated vsync unavailable: %s\n",
-            SDL_GetError());
-    s_renderer = SDL_CreateRenderer(s_window, -1, SDL_RENDERER_ACCELERATED);
+  const char *driver = kApis[want].sdl_driver;
+  if (driver) {
+    s_renderer = CreateSdlRenderer(
+        driver, want == kDkc1ApiSoftware ? SDL_RENDERER_SOFTWARE : renderer_flags);
+    if (!s_renderer)
+      fprintf(stderr, "[video] %s failed (%s); trying the others\n",
+              kApis[want].label, SDL_GetError());
   }
+  /* Auto, or the chosen one failed: newest first, down to the CPU. */
+  static const char *const kFallback[] = {
+#ifdef _WIN32
+      "direct3d11", "direct3d", "opengl",
+#elif defined(__APPLE__)
+      "metal", "opengl",
+#else
+      "opengl", "opengles2",
+#endif
+  };
+  for (size_t i = 0; !s_renderer && i < sizeof kFallback / sizeof *kFallback; i++)
+    if (SdlHasRenderDriver(kFallback[i]))
+      s_renderer = CreateSdlRenderer(kFallback[i], renderer_flags);
   if (!s_renderer)
-    s_renderer = SDL_CreateRenderer(s_window, -1, SDL_RENDERER_SOFTWARE);
+    s_renderer = CreateSdlRenderer(NULL, renderer_flags);
+  if (!s_renderer)
+    s_renderer = CreateSdlRenderer("software", SDL_RENDERER_SOFTWARE);
   if (!s_renderer)
     return false;
+  s_active_api = ApiOfRenderer(s_renderer);
+  /* SDL2 quietly tries its other renderers when the hinted one fails. */
+  if (driver && s_active_api != want)
+    fprintf(stderr, "[video] %s could not start here; fell back\n", kApis[want].label);
+  fprintf(stderr, "[video] graphics API: %s\n",
+          s_active_api != kDkc1ApiAuto ? kApis[s_active_api].label : "SDL renderer");
 
   if (EnvironmentEnabled("DKC1_FPS_STATS")) {
     SDL_RendererInfo info;
@@ -1239,7 +1358,9 @@ static void InitDisplayLink(void) {
 /* Width in source columns needed to fill an output of w x h device pixels
  * at the SNES 7:6 pixel aspect, before clamping to the supported range. */
 static double AutoNeededWidth(int w, int h) {
-  return (double)w / h * kDkc1VideoHeight * kSnesPixelAspectDenominator /
+  const uint32_t *footer; int footer_width;
+  const int rows = kDkc1VideoHeight + Dkc1ModsFooter(&footer, &footer_width);
+  return (double)w / h * rows * kSnesPixelAspectDenominator /
          kSnesPixelAspectNumerator;
 }
 
@@ -1294,6 +1415,32 @@ static SDL_Texture *SharpPrescale(const SDL_Rect *destination) {
   return s_prescale_texture;
 }
 
+/* A window with a fixed aspect grows by the strip a mod keeps under the
+ * picture (and shrinks again), so the picture itself keeps its size. */
+static void FitWindowToFooter(void) {
+  static int applied;
+  const uint32_t *footer; int footer_width;
+  const int rows = s_gl_presenter ? Dkc1ModsFooter(&footer, &footer_width) : 0;
+  if (rows == applied || s_fullscreen || s_aspect_auto) return;
+  const int before = applied;
+  applied = rows;
+  if (SDL_GetWindowFlags(s_window) &
+      (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED | SDL_WINDOW_FULLSCREEN_DESKTOP))
+    return;
+  int w, h;
+  SDL_GetWindowSize(s_window, &w, &h);
+  SDL_Rect usable;
+  const int wanted = (h * (kDkc1VideoHeight + rows) +
+                      (kDkc1VideoHeight + before) / 2) / (kDkc1VideoHeight + before);
+  if (rows > before &&
+      SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(s_window), &usable) == 0 &&
+      wanted > usable.h - 60) {
+    applied = before;  /* no room on this screen: the picture is fitted instead */
+    return;
+  }
+  SDL_SetWindowSize(s_window, w, wanted);
+}
+
 static void PreparePresentation(void) {
   const uint8_t *display=Dkc1DesktopColorFilterApply(&s_color_filter,s_pixels,
       s_display_pixels,(size_t)s_width*kDkc1VideoHeight);
@@ -1302,6 +1449,8 @@ static void PreparePresentation(void) {
   /* The flat OpenGL display draws overlay icons at window resolution; any
    * other path keeps them in the frame (applies from the next overlay). */
   Dkc1ModsSetHiresSprites(s_gl_presenter && s_graphics.display == kDkc1DisplayFlat);
+  Dkc1ModsSetFooterSupported(s_gl_presenter);
+  FitWindowToFooter();
   if (s_gl_presenter) {
     const Dkc1OverlaySprite *overlay = NULL;
     const int count = Dkc1ModsOverlaySprites(&overlay);
@@ -1319,7 +1468,18 @@ static void PreparePresentation(void) {
       n++;
     }
     Dkc1WindowsGraphicsSetSprites(sprites, n);
-    Dkc1WindowsGraphicsDraw((const uint32_t *)display,s_width,kDkc1VideoHeight,
+    /* A mod's strip goes under the picture; both are fitted as one image. */
+    static uint32_t tall[kDkc1VideoMaxWidth * (kDkc1VideoHeight + 48)];
+    const uint32_t *footer; int footer_width, height = kDkc1VideoHeight;
+    const int rows = Dkc1ModsFooter(&footer, &footer_width);
+    if (rows > 0 && rows <= 48 && footer_width == s_width) {
+      const size_t picture = (size_t)s_width * kDkc1VideoHeight;
+      memcpy(tall, display, picture * 4);
+      memcpy(tall + picture, footer, (size_t)s_width * rows * 4);
+      display = (const uint8_t *)tall;
+      height += rows;
+    }
+    Dkc1WindowsGraphicsDraw((const uint32_t *)display,s_width,height,
                            PresentationWidth(),&s_graphics);
     return;
   }
@@ -1610,6 +1770,7 @@ static bool PadButtonBound(int standard_button) {
 
 static uint32_t PollInput(void) {
   s_host_actions = 0;
+  Dkc1ModsSetTriggers(false, false);
   if (!(SDL_GetWindowFlags(s_window) & SDL_WINDOW_INPUT_FOCUS) ||
       (SDL_GetModState() & KMOD_GUI)) return 0;
   const uint8_t *keys = SDL_GetKeyboardState(NULL);
@@ -1645,6 +1806,15 @@ static uint32_t PollInput(void) {
                                   SDL_CONTROLLER_AXIS_TRIGGERLEFT) / 129);
     state->right_trigger = (uint8_t)(SDL_GameControllerGetAxis(pad,
                                    SDL_CONTROLLER_AXIS_TRIGGERRIGHT) / 129);
+  }
+  {
+    enum { kTriggerHeld = 60 }; /* of 254 */
+    bool left = false, right = false;
+    for (size_t i = 0; i < count; i++) {
+      left |= pads[i].left_trigger > kTriggerHeld;
+      right |= pads[i].right_trigger > kTriggerHeld;
+    }
+    Dkc1ModsSetTriggers(left, right);
   }
   unsigned menu_buttons=0;
   for (size_t i=0;i<count;i++) menu_buttons|=pads[i].buttons;
@@ -2007,6 +2177,80 @@ static void QuickLoad(void) {
   UpdateTitle();
 }
 
+static void OverlayMenuClosed(void);
+static void SyncTextInput(void);
+
+/* The machine as it was before the first frame, for Reset Game. */
+static uint8_t *s_power_on;
+static size_t s_power_on_size;
+
+static void SavePowerOnState(void) {
+  const size_t size = RtlSaveSnapshotToMemory(NULL, 0);
+  s_power_on = size ? malloc(size) : NULL;
+  if (s_power_on && RtlSaveSnapshotToMemory(s_power_on, size) == size) {
+    s_power_on_size = size;
+  } else {
+    free(s_power_on);
+    s_power_on = NULL;
+  }
+}
+
+static bool ConfirmReset(void) {
+  const SDL_MessageBoxButtonData buttons[] = {
+      {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancel"},
+      {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Reset"}};
+  const SDL_MessageBoxData box = {
+      SDL_MESSAGEBOX_WARNING, s_window, "Reset Game",
+      "Restart the game from the beginning?\n"
+      "Progress since your last in-game save will be lost.",
+      2, buttons, NULL};
+  int button = 0;
+  return SDL_ShowMessageBox(&box, &button) == 0 && button == 1;
+}
+
+/* Like the console's reset button: the game starts again from power-on and
+ * the in-game saves stay. Quick saves, settings, mods and an online session
+ * are left alone. */
+static void ResetGame(void) {
+  if (Dkc1ModMenuIsLauncher() || !s_power_on) return; /* not started yet */
+  StopControllerRumble();
+  if (s_audio_device) SDL_PauseAudioDevice(s_audio_device, 1);
+  const bool confirmed = ConfirmReset();
+  s_input_release_gate = 1;
+  s_host_actions = s_previous_host_actions = 0;
+  if (!confirmed) {
+    if (!s_paused && !Dkc1ModMenuIsOpen()) ResetAudioTimeline();
+    s_reanchor_pacer = 1;
+    return;
+  }
+  if (Dkc1ModMenuIsOpen()) {
+    Dkc1ModMenuClose();
+    OverlayMenuClosed();
+  }
+  uint8_t saves[kDkc1SramSize];
+  const size_t save_size = (size_t)g_sram_size < sizeof saves ? (size_t)g_sram_size : sizeof saves;
+  memcpy(saves, g_sram, save_size);
+  if (!RtlLoadSnapshotFromMemory(s_power_on, s_power_on_size)) {
+    snprintf(s_status, sizeof s_status, "reset FAILED");
+    s_reanchor_pacer = 1;
+    return;
+  }
+  /* As the start menu's scene does when it hands over: a snapshot does not
+   * carry the audio pacing and SPC player state (1: keep the saves). */
+  RtlReset(1);
+  memcpy(g_sram, saves, save_size);
+  ClearRewind();
+  s_rewinding = 0;
+  s_paused = s_step_once = 0;
+  ReconcileHostTimeline();
+  ReanchorRecorder();
+  Dkc1ModsOnStateLoaded();
+  Dkc1AchievementsStateLoaded();
+  Dkc1BeginDrawing(s_pixels, (size_t)s_width * 4);
+  SyncTextInput();
+  snprintf(s_status, sizeof s_status, "game reset");
+}
+
 static void ExportRepro(void) {
   if (s_rewinding) ReanchorRecorder();
   char bundle[PATH_MAX];
@@ -2262,7 +2506,7 @@ static void SyncTextInput(void) {
 
 enum {
   kSetDisplay, kSetUpscaler, kSetScreen, kSetAspect, kSetScale, kSetFullscreen,
-  kSetAudio, kSetVolume,
+  kSetApi, kSetAudio, kSetVolume,
   kSetKey0, kSetPad0 = kSetKey0 + 12, kSetResetControls = kSetPad0 + 12,
   kSetPartner, kSetLauncher, kSetSlot, kSetWall,
   kSetCount
@@ -2271,6 +2515,9 @@ static const char *const kBindingNames[12] = {
     "Up", "Down", "Left", "Right", "A", "B", "X", "Y", "L", "R", "Start", "Select"};
 static Dkc1HostSetting s_setting_items[kSetCount];
 static char s_setting_labels[24][32];
+/* The Graphics API choices this machine offers, and their kDkc1Api ids. */
+static char s_api_choices[160];
+static int s_api_menu[kDkc1ApiCount], s_api_menu_count;
 
 static void BuildSettingItems(void) {
   const Dkc1HostSetting fixed[] = {
@@ -2296,6 +2543,17 @@ static void BuildSettingItems(void) {
                     "Wall extrapolation (restart)", "Off|Experimental"},
   };
   memcpy(s_setting_items, fixed, sizeof fixed);
+  s_api_choices[0] = 0;
+  s_api_menu_count = 0;
+  for (int api = 0; api < kDkc1ApiCount; api++) {
+    if (!ApiAvailable(api)) continue;
+    if (s_api_menu_count)
+      SDL_strlcat(s_api_choices, "|", sizeof s_api_choices);
+    SDL_strlcat(s_api_choices, kApis[api].label, sizeof s_api_choices);
+    s_api_menu[s_api_menu_count++] = api;
+  }
+  s_setting_items[kSetApi] = (Dkc1HostSetting){
+      kDkc1SettingGraphics, kDkc1SettingChoice, "Graphics API (restart)", s_api_choices};
   for (int i = 0; i < 12; i++) {
     snprintf(s_setting_labels[i], sizeof s_setting_labels[i], "Key: %s", kBindingNames[i]);
     snprintf(s_setting_labels[12 + i], sizeof s_setting_labels[12 + i], "Pad: %s",
@@ -2316,6 +2574,10 @@ static int SettingGet(int i) {
     case kSetAspect: return g->aspect == 2;
     case kSetScale: return g->window_scale;
     case kSetFullscreen: return g->fullscreen;
+    case kSetApi:
+      for (int k = 0; k < s_api_menu_count; k++)
+        if (s_api_menu[k] == g->graphics_api) return k;
+      return 0;
     case kSetAudio: return g->audio_enabled;
     case kSetVolume: return g->volume;
     case kSetPartner: return g->partner_celebration;
@@ -2356,6 +2618,16 @@ static void SettingSet(int i, int v) {
     case kSetAspect: g.aspect = v ? 2 : 0; break;
     case kSetScale: g.window_scale = v; break;
     case kSetFullscreen: g.fullscreen = v; break;
+    case kSetApi:
+      if (v < 0 || v >= s_api_menu_count) return;
+      g.graphics_api = s_api_menu[v];
+      if (g.graphics_api != s_graphics.graphics_api) {
+        char note[96];
+        snprintf(note, sizeof note, "Graphics API: %s after a restart",
+                 kApis[g.graphics_api].label);
+        Dkc1ModsNotify(note);
+      }
+      break;
     case kSetAudio: g.audio_enabled = v; break;
     case kSetVolume: g.volume = v; break;
     case kSetPartner: g.partner_celebration = v; Dkc1SetPartnerCelebration(v != 0); break;
@@ -2745,6 +3017,9 @@ void Dkc1MacMenuCommand(int command) {
     case kDkc1MacMenuExportRepro:
       ExportRepro();
       return;
+    case kDkc1MacMenuResetGame:
+      ResetGame();
+      break;
     case kDkc1MacMenuRetroAchievements:
       OpenOverlayMenu();
       Dkc1ModMenuOpenRetroAchievements();
@@ -3154,6 +3429,8 @@ int main(int argc, char **argv) {
     SDL_Quit();
     return 13;
   }
+
+  SavePowerOnState();
 
   {
     /* Lua mods: <user dir>/mods first, then the examples bundled next to

@@ -252,6 +252,7 @@ void Dkc1MacInstallMenu(void) {
     AddCommand(game, @"Quick Load State", kDkc1MacMenuQuickLoad, @"l",
                NSEventModifierFlagCommand);
     [game addItem:[NSMenuItem separatorItem]];
+    AddCommand(game, @"Reset Game…", kDkc1MacMenuResetGame, @"", 0);
     AddCommand(game, @"Export Repro Bundle", kDkc1MacMenuExportRepro, @"",
                0);
     AddCommand(game,@"Pause Menu…",kDkc1MacMenuPauseMenu,@"",0);

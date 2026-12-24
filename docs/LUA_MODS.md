@@ -195,6 +195,7 @@ same rules but were not played to the end.
 | `dkc.actor(slot)` | One actor by slot (even offset `$02..$32`) |
 | `dkc.set_actor(slot, field, value)` | Writes a field: those of the actor table or any of `dkc.actor_fields` |
 | `dkc.world_to_screen(x, y)` | An actor's position on screen (uses the level's own Y base, so it also works in the water levels) |
+| `dkc.view_shift()` | How far the wide picture is slid sideways near a level wall, in pixels. Subtract it from the x of `dkc.world_to_screen` to match what is drawn |
 | `dkc.wram.<Name>` | Named addresses from the RAM map (`dkc1_wram_gen.h`) |
 | `dkc.actor_fields.<Name>` | Base of each actor field (address = base + slot) |
 
@@ -313,14 +314,26 @@ reload) is ignored, as is the first half second in a room.
 | `net.status()` | `"off"`, `"hosting"`, `"connecting"` or `"connected"` |
 | `net.id()` | Your player number (1-16), or `nil` |
 | `net.name()` / `net.set_name(name)` | Your name (15 printable ASCII characters), sent when you host or join |
-| `net.players()` | List of `{id, name, me, in_level, level, area, x, y, kong}` |
+| `net.players()` | List of `{id, name, me, in_level, level, area, x, y, kong, skin}`; `skin` is `nil` for the plain Kong |
+| `net.skin(kong, id, frame, x, y, flip)` | That Kong (`KONG_DONKEY` or `KONG_DIDDY`) is drawn this frame as picture `frame` of the skin `id`, standing at `x, y` in the game's 256-pixel view. The other players see it on our ghost. `net.skin(kong)` goes back to the plain Kong |
+
+**Skins on ghosts.** A ghost wears the character skin its player is using, in
+every online mode (plain ghosts, shared world, and modes made by mods). The
+skin mod reports what it draws with `net.skin`; the game sends the skin's id
+and picture number, never the picture itself, and draws it from `ghosts.bin`
+in the mod folder. That file is read even while the mod is disabled, so you
+see other players' skins without wearing one. Without the file, or with a
+skin you do not have, the ghost is the plain Kong. A ghost riding an animal
+buddy or a mine cart is drawn with it. After changing the pictures of
+`skin-pack` or `dixie-kong`, run `python tools/build_ghost_skins.py`.
 
 How it works:
 
 - The host is the only one who needs a reachable port: over the internet,
   forward that **UDP** port on the router to the host's computer. Clients
   send to the host and the host relays to everyone else.
-- Every player sends their state once per frame (17 bytes); in a shared
+- Every player sends their state once per frame (37 bytes, up to 67 with a
+  skin; builds without skins ignore the extra bytes); in a shared
   world also their world every 10 frames (298 bytes), and the host sends
   each player the merged world for their room. The host drops a player
   after 10 seconds without packets, and a client gives up after 10
@@ -328,8 +341,9 @@ How it works:
 - Chat messages are sent three times and duplicates are dropped, so a
   lost packet rarely loses a message; there is no other retransmission.
 - Ghost art comes straight from the ROM: the pose pointer table at
-  `$BB:CC9C` (indexed by `$0D11`), with Donkey's palette at `$F9:B785`
-  and Diddy's at `$FC:8440`, matched byte for byte against CGRAM.
+  `$BB:CC9C` (indexed by `$0D11`), with the palette the player's own game
+  uses (the pointers at `$1AD3`, in bank `$BC`), so ghosts darken with the
+  level.
 - The position uses the `dkc.world_to_screen` mapping, so it shares its
   limits: it was checked in Jungle Hijinxs and Very Gnawty's Lair.
 - There is no encryption or authentication; play with people you trust.
@@ -379,6 +393,9 @@ remember what you wrote (see `mods/night-mode`).
   `BUTTON_X`, `BUTTON_L` and `BUTTON_R`.
 - To change the controller input, return new masks from
   `HOOK_BEFORE_UPDATE`.
+- `input.trigger("left")` and `input.trigger("right")`: L2 or R2 is held on
+  a controller. The original pad had no such buttons, so they are free for
+  mods (unless the player bound them in the controls).
 - `input.key_down("F")` and `input.key_pressed("F")`: keyboard. Names are
   SDL's (`"A"`, `"Space"`, `"Left Shift"`, `"F3"`, `"Keypad 1"`…). They
   return `false` while the console or the menu is open, and always in the
@@ -396,6 +413,7 @@ Colours: `0xRRGGBB` is opaque. For transparency, build the colour with
 | Function | Does |
 |---|---|
 | `hud.width()`, `hud.height()` | Canvas size |
+| `hud.footer(rows)` | Keep a black strip of up to 48 rows under the picture for this frame; call it in the HUD hook, then draw with `hud.rect`, `hud.pixel` and `hud.text` from y = 224 on. Nothing of the picture is covered. False when this display cannot show it |
 | `hud.rect(x, y, w, h, color)` / `hud.rect_outline(...)` | Filled rectangle or just its outline |
 | `hud.pixel(x, y, color)` | One pixel |
 | `hud.text(text, x, y, color, scale, shadow)` | Text in the game's font (see below); `\n` breaks lines (10 px per line); returns the width |
@@ -476,7 +494,19 @@ the mod loads, the function gets the saved value once.
 | `infinite-lives.lua` | Single-file mod that writes memory |
 | `moon-jump.lua` | Reading the controller and moving the player (`set_actor`) |
 | `night-mode` | Tinting the palette with `ppu` |
+| `dkc-golden` | A game mode: hold the golden banana the longest, alone or online (its `README.md`) |
 | `_template` | Starting template |
+
+**Mods shipped separately.** `skin-pack` (character skins drawn as the
+game's own sprites; L or L1 opens its menu), `dixie-kong` (Dixie Kong with
+her ponytail spin) and `arctic-jungle` (Jungle Hijinx drawn as a snow
+stage) are not in this repository, because their pictures come from other
+games and from real people. Neither is `dkc-golden`'s pre-rendered golden
+banana; without `golden_banana.png` the mod draws its own placeholder. The
+scripts that made the art are in `tools/skin_builder/`,
+`tools/arctic_jungle/` and `tools/build_ghost_skins.py`; they need the
+source models, which are not included. Put a shared mod folder in
+`<user dir>/mods`; `.gitignore` keeps those folders out of commits.
 
 The entrance table comes from the `EntranceID` names in Yoshifanatic1's
 DKC1 disassembly (`tools/data/dkc1_entrances.txt`);

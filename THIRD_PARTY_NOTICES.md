@@ -21,6 +21,16 @@ Exact revisions, uses and complete license texts are recorded under
   numeric Donkey animation identifiers and semantic names, cross-checked at
   revision `c2080f40469c716923f550706509a0d354229841`. The disassembly itself,
   its comments, and ROM-derived assembly are not copied into this repository.
+- The menus' free art (used when no Donkey Kong 64 ROM is given), baked
+  into the desktop hosts by `tools/build_menu_art.py`:
+  - the "Slamma menu font", a Modified Version of Freckle Face, (c) 2012
+    Brian J. Bonislawsky DBA Astigmatic (AOETI), Reserved Font Name
+    "Freckle Face", SIL Open Font License 1.1
+    ([`third_party/fonts/freckle-face/`](third_party/fonts/freckle-face/README.md));
+  - wood from ambientCG's Planks019 and WoodFloor043, CC0 1.0
+    ([`third_party/menu-art/`](third_party/menu-art/README.md)). The metal
+    straps and the arrow are drawn by the tool.
+  No Donkey Kong 64 asset is stored in the repository or any build.
 - The desktop hosts include an unmodified subset of RetroAchievements'
   `rcheevos` v12.5.0 (MIT), commit `1433173220a7eaede6a9ed7a18e94117be1821e0`,
   in [`third_party/rcheevos/`](third_party/rcheevos/README.md) with its

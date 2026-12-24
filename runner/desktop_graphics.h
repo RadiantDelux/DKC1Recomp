@@ -4,6 +4,13 @@
 
 enum { kDkc1UpscalerNearest, kDkc1UpscalerBilinear,
        kDkc1UpscalerReconstruct, kDkc1UpscalerSharpBilinear };
+/* Graphics API for the window (applied at the next launch). Auto is the
+ * OpenGL 3.3 presenter where there is one (every filter), then SDL's own
+ * renderers; the others pick one. Only the OpenGL 3.3 and Metal presenters
+ * draw the CRT and reconstruct filters. Stored by number: keep the order. */
+enum { kDkc1ApiAuto, kDkc1ApiOpenGl33, kDkc1ApiDirect3D11, kDkc1ApiDirect3D12,
+       kDkc1ApiDirect3D9, kDkc1ApiOpenGl21, kDkc1ApiOpenGles2, kDkc1ApiMetal,
+       kDkc1ApiSoftware, kDkc1ApiCount };
 typedef struct Dkc1GraphicsSettings {
   int display, upscaler, screen;
   int reconstruct_mode, strength, softness, shading;
@@ -12,6 +19,7 @@ typedef struct Dkc1GraphicsSettings {
   int audio_enabled, volume, state_slot;
   int aquatic_fixes;
   int launcher, partner_celebration; /* start menu at launch, partner poses */
+  int graphics_api;                  /* kDkc1Api* */
 } Dkc1GraphicsSettings;
 void Dkc1GraphicsDefault(Dkc1GraphicsSettings *s);
 void Dkc1GraphicsClamp(Dkc1GraphicsSettings *s);

@@ -131,6 +131,11 @@ bool Dkc1ModMenuWantsText(void);
  * of the frame and listed for the presenter instead. */
 void Dkc1ModsSetHiresSprites(bool enabled);
 int Dkc1ModsOverlaySprites(const Dkc1OverlaySprite **sprites);
+
+/* The strip a mod keeps under the picture: its height (0: none), its ARGB
+ * pixels and their width. The host says whether it can show one. */
+int Dkc1ModsFooter(const uint32_t **pixels, int *width);
+void Dkc1ModsSetFooterSupported(bool supported);
 /* Opens the overlay menu straight on the RetroAchievements page. */
 void Dkc1ModMenuOpenRetroAchievements(void);
 /* The start menu: the menu over a full-screen backdrop, shown before the
@@ -153,6 +158,8 @@ int Dkc1ModsEnabledCount(void);
 void Dkc1ModsMixAudio(int16_t *samples, int frames, int channels, int rate);
 /* Keyboard state for this frame, indexed like key_scancode. */
 void Dkc1ModsSetKeyboard(const uint8_t *state, int count);
+/* L2 and R2 of any connected controller, once per frame. */
+void Dkc1ModsSetTriggers(bool left, bool right);
 bool Dkc1ModConsoleIsOpen(void);
 void Dkc1ModConsoleOpen(void);
 void Dkc1ModConsoleClose(void);
@@ -180,6 +187,11 @@ static inline void Dkc1ModMenuClose(void) {}
 static inline void Dkc1ModMenuInput(int a) { (void)a; }
 static inline bool Dkc1ModMenuWantsText(void) { return false; }
 static inline void Dkc1ModsSetHiresSprites(bool e) { (void)e; }
+static inline int Dkc1ModsFooter(const uint32_t **p, int *w) {
+  *p = 0; *w = 0;
+  return 0;
+}
+static inline void Dkc1ModsSetFooterSupported(bool s) { (void)s; }
 static inline int Dkc1ModsOverlaySprites(const Dkc1OverlaySprite **s) {
   *s = NULL;
   return 0;
@@ -197,6 +209,7 @@ static inline void Dkc1ModsMixAudio(int16_t *s, int f, int c, int r) {
   (void)s; (void)f; (void)c; (void)r;
 }
 static inline void Dkc1ModsSetKeyboard(const uint8_t *s, int c) { (void)s; (void)c; }
+static inline void Dkc1ModsSetTriggers(bool l, bool r) { (void)l; (void)r; }
 static inline bool Dkc1ModConsoleIsOpen(void) { return false; }
 static inline void Dkc1ModConsoleOpen(void) {}
 static inline void Dkc1ModConsoleClose(void) {}

@@ -5,6 +5,7 @@
 #include "dkc1_mods.h"
 #include "dkc1_achievements.h"
 #include "dkc1_dk64_assets.h"
+#include "dkc1_menu_art.h"
 
 #include "dkc1_game_font.h"
 #include "dkc1_mod_font.h"
@@ -267,6 +268,12 @@ static struct {
   size_t pitch;
   bool active;
 } s_canvas;
+/* A strip under the picture that a mod can ask for (hud.footer). Its rows
+ * follow the picture's: y = 224 is its first one. */
+enum { kFooterMax = 48 };
+static uint32_t s_footer_px[kMaxFrameWidth * kFooterMax];
+static int s_footer_h, s_footer_w;
+static bool s_footer_ok;
 static uint8_t s_clean[kMaxFrameWidth * kFrameHeight * 4];
 static int s_clean_w, s_clean_h;
 static bool s_clean_valid;
@@ -462,7 +469,10 @@ static void StorageFree(Mod *m) {
 /* ------------------------------------------------------------------------ */
 /* Mod lifecycle                                                             */
 
+static void SkinRelease(const Mod *m);
+
 static void ModUnload(Mod *m) {
+  SkinRelease(m);
   if (m->L) lua_close(m->L);
   m->L = NULL;
   memset(m->hook_count, 0, sizeof m->hook_count);
@@ -720,6 +730,16 @@ static void LoadAll(void) {
   s_mod_count = 0;
   for (int i = 0; i < s_config.mod_dir_count; i++) ScanDir(s_dirs[i]);
   qsort(s_mods, (size_t)s_mod_count, sizeof *s_mods, CompareMods);
+  /* Skins for the online ghosts, also from mods that are off. */
+  Dkc1GhostSkinsFree();
+  int skins = 0;
+  for (int i = 0; i < s_mod_count; i++) {
+    char path[1100];
+    if (s_mods[i].single_file) continue;
+    snprintf(path, sizeof path, "%s/ghosts.bin", s_mods[i].dir);
+    skins += Dkc1GhostSkinsLoad(path);
+  }
+  if (skins) fprintf(stderr, "[mods] %d ghost skins\n", skins);
   for (int i = 0; i < s_mod_count; i++) {
     Mod *m = &s_mods[i];
     m->enabled = s_has_override ? IdInList(s_override, m->id)
@@ -801,6 +821,7 @@ static void ConsoleShutdown(void);
 void Dkc1ModsShutdown(void) {
   Dkc1NetLeave();
   Dkc1GhostFree();
+  Dkc1GhostSkinsFree();
   ConsoleShutdown();
   UnloadAll();
   s_initialized = false;
@@ -1258,10 +1279,12 @@ void Dkc1ModsOnStateLoaded(void) { Dkc1ModsLoadState(NULL); }
 /* Colours: 0xRRGGBB is opaque; hud.rgba() stores (255 - alpha) in the top
  * byte so plain hex literals never come out invisible. */
 static void BlendPixel(int x, int y, uint32_t color) {
-  if (x < 0 || y < 0 || x >= s_canvas.w || y >= s_canvas.h) return;
+  if (x < 0 || y < 0 || x >= s_canvas.w || y >= s_canvas.h + s_footer_h) return;
   const uint32_t alpha = 255u - (color >> 24);
   if (!alpha) return;
-  uint32_t *p = (uint32_t *)(s_canvas.px + (size_t)y * s_canvas.pitch) + x;
+  uint32_t *p = y >= s_canvas.h
+      ? s_footer_px + (size_t)(y - s_canvas.h) * s_canvas.w + x
+      : (uint32_t *)(s_canvas.px + (size_t)y * s_canvas.pitch) + x;
   if (alpha == 255) {
     *p = (*p & 0xff000000u) | (color & 0xffffffu);
     return;
@@ -1276,7 +1299,8 @@ static void BlendPixel(int x, int y, uint32_t color) {
 static void FillRect(int x, int y, int w, int h, uint32_t color) {
   int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
   int x1 = x + w > s_canvas.w ? s_canvas.w : x + w;
-  int y1 = y + h > s_canvas.h ? s_canvas.h : y + h;
+  const int bottom = s_canvas.h + s_footer_h;
+  int y1 = y + h > bottom ? bottom : y + h;
   for (int yy = y0; yy < y1; yy++)
     for (int xx = x0; xx < x1; xx++) BlendPixel(xx, yy, color);
 }
@@ -1934,6 +1958,13 @@ static int L_WorldToScreen(lua_State *L) {
   return 2;
 }
 
+/* Near a level wall the wide picture is slid sideways; world_to_screen does
+ * not include that. On screen: world_to_screen x minus this. */
+static int L_ViewShift(lua_State *L) {
+  lua_pushinteger(L, Dkc1VideoPresentationBias());
+  return 1;
+}
+
 /* hud.* ------------------------------------------------------------------- */
 
 static int L_HudWidth(lua_State *L) {
@@ -2179,6 +2210,67 @@ static const uint32_t kGhostColors[kDkc1NetMaxPlayers] = {
   0x40e0d0, 0xf0f0f0, 0xff5050, 0xa0e040, 0x8098ff, 0xffb0b0,
   0xe0c080, 0x60ffb0, 0xd070ff, 0xc0c0c0};
 
+/* What each Kong wears, as set by net.skin(): sent with our position. */
+static struct {
+  const Mod *owner; /* NULL: the game's own Kong */
+  char id[kDkc1NetSkinMax + 1];
+  uint16_t frame;
+  int16_t dx, dy;
+  uint8_t flip;
+} s_skin[2]; /* Donkey, Diddy */
+
+static void SkinRelease(const Mod *m) {
+  for (int k = 0; k < 2; k++)
+    if (s_skin[k].owner == m) memset(&s_skin[k], 0, sizeof s_skin[k]);
+}
+
+static uint16_t ActorPalette(uint32_t slot) {
+  /* $0C69: YXPPCCCT; $1AD3: the palette pointer in each sprite palette. */
+  return Read16(0x1ad3 + (uint32_t)((Read16(0x0c69 + slot) >> 9) & 7) * 2);
+}
+static bool KongPalette(uint16_t p) {
+  return p == 0x849a || p == 0x84b8 || p == 0x8422 || p == 0x8440;
+}
+
+/* On an animal buddy the game swaps graphics: the Kong's actor draws the
+ * animal and the animal's actor draws the Kong. In a mine cart the cart is an
+ * actor of its own, drawn over him. */
+static void NetLocalRide(Dkc1NetPlayerState *st, uint32_t own) {
+  enum { kMineCart = 0x51 };
+  for (uint32_t slot = kActorFirst; slot <= kActorLast; slot += kActorStep) {
+    const uint16_t id = Read16(0x0d45 + slot), anim = Read16(0x10d1 + slot);
+    const int dx = (int16_t)(Read16(0x0b19 + slot) - st->x);
+    const int dy = (int16_t)(Read16(0x0bc1 + slot) - st->y);
+    if (id >= 0x09 && id <= 0x0c) {
+      const bool rides = anim == 0x1b || anim == 0x1c || anim == 0x1d || anim == 0x5b ||
+                         anim == 0x83 || anim == 0x84 || anim == 0x85 || anim == 0xc3 ||
+                         (KongPalette(ActorPalette(slot)) && !KongPalette(ActorPalette(own)));
+      if (!rides) continue;
+      st->has_prop = 1;
+      st->prop_pose = st->pose;
+      st->prop_palette = st->palette;
+      st->prop_flip = st->facing_left;
+      st->pose = Read16(0x0d11 + slot);
+      st->palette = ActorPalette(slot);
+      st->facing_left = (Read16(0x0c69 + slot) & 0x4000) != 0;
+      st->kong_dx = (int16_t)dx;
+      st->kong_dy = (int16_t)dy;
+      return;
+    }
+    const bool seated = st->kong == 2 ? st->pose >= 3764 && st->pose <= 3840
+                                      : st->pose >= 1732 && st->pose <= 1808;
+    if (id == kMineCart && seated && abs(dx) < 40 && abs(dy) < 40) {
+      st->has_prop = st->prop_front = 1;
+      st->prop_pose = Read16(0x0d11 + slot);
+      st->prop_palette = ActorPalette(slot);
+      st->prop_flip = (Read16(0x0c69 + slot) & 0x4000) != 0;
+      st->prop_dx = (int16_t)dx;
+      st->prop_dy = (int16_t)dy;
+      return;
+    }
+  }
+}
+
 static void NetLocalState(Dkc1NetPlayerState *st) {
   memset(st, 0, sizeof *st);
   st->entrance = Read16(0x003e);
@@ -2190,6 +2282,16 @@ static void NetLocalState(Dkc1NetPlayerState *st) {
   st->pose = Read16(0x0d11 + (uint32_t)slot);
   st->facing_left = (Read16(0x0c69 + (uint32_t)slot) & 0x4000) != 0;
   st->kong = (uint8_t)Read16(0x0d45 + (uint32_t)slot);
+  st->palette = ActorPalette((uint32_t)slot);
+  NetLocalRide(st, (uint32_t)slot);
+  if ((st->kong == 1 || st->kong == 2) && s_skin[st->kong - 1].owner) {
+    const int k = st->kong - 1;
+    CopyString(st->skin, sizeof st->skin, s_skin[k].id);
+    st->skin_frame = s_skin[k].frame;
+    st->skin_dx = s_skin[k].dx;
+    st->skin_dy = s_skin[k].dy;
+    st->skin_flip = s_skin[k].flip;
+  }
 }
 
 typedef struct NetCall { int id; const char *name, *text; } NetCall;
@@ -2297,12 +2399,35 @@ static void DrawGhost(const Dkc1NetPlayerState *st, const char *name, uint32_t c
   if (!GhostScreen(st, &sx, &sy)) return;
   sx += dx;
   if (sx < -128 || sx > s_canvas.w + 128 || sy < -128 || sy > s_canvas.h + 160) return;
-  Dkc1GhostDraw(s_canvas.px, s_canvas.pitch, s_canvas.w, s_canvas.h, sx, sy,
-                st->pose, st->facing_left, st->kong, 176);
-  if (!name || !Dkc1GhostBounds(st->pose, &x0, &y0, &x1, &y1)) return;
+  enum { kGhostAlpha = 176 };
+  const int prop_x = sx + st->prop_dx, prop_y = sy - st->prop_dy; /* world y grows upwards */
+  if (st->has_prop && !st->prop_front)
+    Dkc1GhostDraw(s_canvas.px, s_canvas.pitch, s_canvas.w, s_canvas.h, prop_x, prop_y,
+                  st->prop_pose, st->prop_flip, st->kong, st->prop_palette, kGhostAlpha);
+  /* Their skin when we have it, the plain Kong otherwise. */
+  int top_y = sy - st->kong_dy;
+  bool drawn = false, known = false;
+  if (st->skin[0]) {
+    drawn = Dkc1GhostSkinDraw(s_canvas.px, s_canvas.pitch, s_canvas.w, s_canvas.h,
+                              sx + st->skin_dx, sy + st->skin_dy, st->skin, st->skin_frame,
+                              st->skin_flip, st->kong, st->palette, kGhostAlpha);
+    if (drawn) {
+      top_y = sy + st->skin_dy;
+      known = Dkc1GhostSkinBounds(st->skin, st->skin_frame, &x0, &y0, &x1, &y1);
+    }
+  }
+  if (!drawn) {
+    Dkc1GhostDraw(s_canvas.px, s_canvas.pitch, s_canvas.w, s_canvas.h, sx + st->kong_dx,
+                  top_y, st->pose, st->facing_left, st->kong, st->palette, kGhostAlpha);
+    known = Dkc1GhostBounds(st->pose, &x0, &y0, &x1, &y1);
+  }
+  if (st->has_prop && st->prop_front)
+    Dkc1GhostDraw(s_canvas.px, s_canvas.pitch, s_canvas.w, s_canvas.h, prop_x, prop_y,
+                  st->prop_pose, st->prop_flip, st->kong, st->prop_palette, kGhostAlpha);
+  if (!name || !known) return;
   const int tw = TextWidth(name, 1);
-  if (ClassicText()) DrawText(name, sx - tw / 2 + 1, sy + y0 - 9, 0x80000000u, 1);
-  DrawText(name, sx - tw / 2, sy + y0 - 10, color, 1);
+  if (ClassicText()) DrawText(name, sx - tw / 2 + 1, top_y + y0 - 9, 0x80000000u, 1);
+  DrawText(name, sx - tw / 2, top_y + y0 - 10, color, 1);
 }
 
 static void DrawGhosts(void) {
@@ -2396,6 +2521,36 @@ static int L_NetSetName(lua_State *L) {
   CopyString(s_net_name, sizeof s_net_name, clean);
   return 0;
 }
+/* net.skin(kong, id, frame, x, y, flip): that Kong (1 Donkey, 2 Diddy) is
+ * drawn as picture `frame` of skin `id`, standing at x, y in the game's
+ * 256-pixel view. Other players see it on our ghost. net.skin(kong) ends it. */
+static int L_NetSkin(lua_State *L) {
+  const lua_Integer kong = luaL_checkinteger(L, 1);
+  luaL_argcheck(L, kong == 1 || kong == 2, 1, "1 (Donkey) or 2 (Diddy)");
+  Mod *m = ModOf(L);
+  if (lua_isnoneornil(L, 2)) {
+    if (s_skin[kong - 1].owner == m) memset(&s_skin[kong - 1], 0, sizeof s_skin[0]);
+    return 0;
+  }
+  size_t len;
+  const char *id = luaL_checklstring(L, 2, &len);
+  luaL_argcheck(L, len > 0 && len <= kDkc1NetSkinMax, 2, "1 to 23 characters");
+  for (size_t i = 0; i < len; i++)
+    luaL_argcheck(L, isalnum((unsigned char)id[i]) || id[i] == '_' || id[i] == '-', 2,
+                  "letters, digits, _ and - only");
+  const lua_Integer frame = luaL_checkinteger(L, 3);
+  const lua_Integer x = luaL_checkinteger(L, 4), y = luaL_checkinteger(L, 5);
+  CopyString(s_skin[kong - 1].id, sizeof s_skin[0].id, id);
+  s_skin[kong - 1].owner = m;
+  s_skin[kong - 1].frame = (uint16_t)frame;
+  s_skin[kong - 1].flip = (uint8_t)lua_toboolean(L, 6);
+  /* Only the Kong we control is sent: measure from where he is this frame. */
+  if (s_net_local.in_level && s_net_local.kong == kong) {
+    s_skin[kong - 1].dx = (int16_t)(x - (int16_t)(s_net_local.x - Read16(0x088b)));
+    s_skin[kong - 1].dy = (int16_t)(y - WorldToScreenY(s_net_local.y));
+  }
+  return 0;
+}
 static int L_NetPlayers(lua_State *L) {
   lua_newtable(L);
   int n = 0;
@@ -2411,6 +2566,7 @@ static int L_NetPlayers(lua_State *L) {
     const bool known = me || p->has_state;
     lua_pushboolean(L, known && st->in_level); lua_setfield(L, -2, "in_level");
     if (known && st->in_level) {
+      if (st->skin[0]) { lua_pushstring(L, st->skin); lua_setfield(L, -2, "skin"); }
       lua_pushinteger(L, LevelOf(st->entrance)); lua_setfield(L, -2, "level");
       lua_pushinteger(L, st->entrance); lua_setfield(L, -2, "area");
       lua_pushinteger(L, st->x); lua_setfield(L, -2, "x");
@@ -2508,12 +2664,14 @@ static void RegisterApi(lua_State *L) {
     {"in_level", L_InLevel},  {"game_mode", L_GameMode},
     {"actor", L_Actor},       {"actors", L_Actors},
     {"player", L_Player},     {"set_actor", L_SetActor},
-    {"world_to_screen", L_WorldToScreen}, {NULL, NULL}};
+    {"world_to_screen", L_WorldToScreen},
+    {"view_shift", L_ViewShift}, {NULL, NULL}};
   SetFuncs(L, "dkc", kDkc);
   static const luaL_Reg kNet[] = {
     {"host", L_NetHost},     {"join", L_NetJoin},       {"leave", L_NetLeave},
     {"say", L_NetSay},       {"status", L_NetStatus},   {"id", L_NetId},
     {"name", L_NetName},     {"set_name", L_NetSetName}, {"players", L_NetPlayers},
+    {"skin", L_NetSkin},
     {NULL, NULL}};
   SetFuncs(L, "net", kNet);
 
@@ -2562,7 +2720,7 @@ static void RegisterApi(lua_State *L) {
   lua_setglobal(L, "MOD_ID");
   lua_pushstring(L, m->name);
   lua_setglobal(L, "MOD_NAME");
-  lua_pushstring(L, "1.1");
+  lua_pushstring(L, "1.2");
   lua_setglobal(L, "DKC_MOD_API_VERSION");
   RegisterExtraApi(L);
 }
@@ -3164,11 +3322,15 @@ static const uint32_t kMenuText = 0x00f0f0f0u;
 static const uint32_t kMenuDim = 0x00909098u;
 static const uint32_t kMenuErr = 0x00ff6060u;
 
-static void WrapText(const char *text, int x, int y, int max_width,
-                     int max_lines, uint32_t color) {
+/* Draws up to max_lines lines (none when color is kWrapCount) and returns
+ * how many the text took. */
+static const uint32_t kWrapCount = 0xffffffffu;
+static int WrapText(const char *text, int x, int y, int max_width,
+                    int max_lines, uint32_t color) {
   char line[128];
   const char *p = text;
-  for (int l = 0; l < max_lines && *p; l++) {
+  int l = 0;
+  for (; l < max_lines && *p; l++) {
     int n = FitText(p, max_width);
     if (p[n] && p[n] != '\n') {
       const int fit = n;
@@ -3178,10 +3340,11 @@ static void WrapText(const char *text, int x, int y, int max_width,
     if (n >= (int)sizeof line) n = (int)sizeof line - 1;
     memcpy(line, p, (size_t)n);
     line[n] = 0;
-    DrawText(line, x, y + l * kDkc1ModFontHeight, color, 1);
+    if (color != kWrapCount) DrawText(line, x, y + l * kDkc1ModFontHeight, color, 1);
     p += n;
     while (*p == ' ') p++;
   }
+  return l;
 }
 
 /* "[x]" / "[ ]" with the mark slot as wide as an x, so names line up in
@@ -3236,19 +3399,30 @@ static void DrawTexture(const Dkc1Dk64Texture *t, int dx, int dy, int dw,
   if (t) DrawTextureColumns(t, 0, t->w, dx, dy, dw, dh, flip, shade);
 }
 
-/* Text in DK64's menu font, height pixels tall; usable only when every
- * character has a glyph (capitals, digits, , . : ! - ' ? % &, space). */
+/* The menu art: DK64's from the user's ROM, else the free set baked into
+ * the build (dkc1_menu_art.h), else NULL and the plain look. */
+static const Dkc1Dk64Texture *MenuTex(int id) {
+  const Dkc1Dk64Texture *t = Dkc1Dk64Get(id);
+  return t ? t : Dkc1MenuArtGet(id);
+}
+
+static const Dkc1Dk64Glyph *MenuGlyph(char c) {
+  return Dkc1Dk64Ready() ? Dkc1Dk64FontGlyph(c) : Dkc1MenuArtGlyph(c);
+}
+
+/* Text in the menu font, height pixels tall; usable only when every
+ * character has a glyph (DK64's: capitals, digits, , . : ! - ' ? % &; the
+ * free font adds / ( ) +). */
 static bool DkTextUsable(const char *text) {
-  if (!Dkc1Dk64Ready()) return false;
   for (const char *c = text; *c; c++)
-    if (*c != ' ' && !Dkc1Dk64FontGlyph(*c)) return false;
+    if (*c != ' ' && !MenuGlyph(*c)) return false;
   return true;
 }
 
 static int DkTextWidth(const char *text, int height) {
   int w = 0;
   for (const char *c = text; *c; c++) {
-    const Dkc1Dk64Glyph *g = Dkc1Dk64FontGlyph(*c);
+    const Dkc1Dk64Glyph *g = MenuGlyph(*c);
     w += (g ? g->w : 9) * height / kDk64FontHeight + 1;
   }
   return w > 0 ? w - 1 : 0;
@@ -3260,7 +3434,7 @@ static void DrawDkTextShaded(const char *text, int x, int y, int height,
                              int dance, int shade) {
   int i = 0;
   for (const char *c = text; *c; c++, i++) {
-    const Dkc1Dk64Glyph *g = Dkc1Dk64FontGlyph(*c);
+    const Dkc1Dk64Glyph *g = MenuGlyph(*c);
     const int gw = (g ? g->w : 9) * height / kDk64FontHeight;
     const double phase = (double)s_menu.tick * 0.11 - i * 0.6;
     const int dy = dance ? (int)lround(sin(phase) * dance) : 0;
@@ -3287,7 +3461,7 @@ static int DrawHeading(const char *text, int x, int y, int height, int scale) {
 /* A wooden panel: darkened DK64 planks inside a gold frame, or the plain
  * translucent fill. */
 static void DrawPanel(int x, int y, int w, int h) {
-  const Dkc1Dk64Texture *plank = Dkc1Dk64Get(kDk64TexPlank);
+  const Dkc1Dk64Texture *plank = MenuTex(kDk64TexPlank);
   if (!plank) {
     FillRect(x, y, w, h, 0x264a3220u);
     FillRect(x, y, w, 1, 0x00f0c030u);
@@ -3329,7 +3503,7 @@ static void DrawPanel(int x, int y, int w, int h) {
 static void DrawPointer(bool selected, int x, int y) {
   if (!selected) return;
   const Dkc1Dk64Texture *arrow =
-      Dkc1Dk64Get(kDk64TexArrowFirst + (int)(s_menu.tick / 3 % 11));
+      MenuTex(kDk64TexArrowFirst + (int)(s_menu.tick / 3 % 11));
   if (arrow) DrawTexture(arrow, x - 6, y + 1, 16, 8, true, 256);
   else DrawText(">", x, y, 0x00f0c030u, 1);
 }
@@ -3340,7 +3514,7 @@ static int s_backdrop_w;
 
 static void DrawBackdrop(void) {
   const int w = s_canvas.w, h = s_canvas.h;
-  const Dkc1Dk64Texture *wood = Dkc1Dk64Get(kDk64TexWood);
+  const Dkc1Dk64Texture *wood = MenuTex(kDk64TexWood);
   if (s_backdrop_w != w) {
     uint8_t *saved_px = s_canvas.px;
     const size_t saved_pitch = s_canvas.pitch;
@@ -3455,7 +3629,10 @@ static void DrawRaPage(void) {
   int y = y0 + 5;
   Dkc1RaStatus st;
   Dkc1AchievementsGetStatus(&st);
-  DrawHeading("RetroAchievements", tx, y - 2, 14, 1);
+  const char *heading = "RetroAchievements";
+  DrawHeading(heading, tx, y - 2, 14, 1);
+  const int heading_w = DkTextUsable(heading) ? DkTextWidth(heading, 14)
+                                              : TextWidth(heading, 1);
 
   if (st.login == kDkc1RaDisabled) {
     WrapText("RetroAchievements is off in this session "
@@ -3495,11 +3672,19 @@ static void DrawRaPage(void) {
     return;
   }
 
+  /* The player beside the heading when both fit, else on a row of its own
+   * below it (narrow frames, long names), never over the heading or past
+   * the panel. */
   char line[200];
   snprintf(line, sizeof line, "%s  (%u points)", st.user, st.score);
   const int uw = TextWidth(line, 1);
-  DrawText(line, x0 + panel_w - 8 - (uw < max_width - 110 ? uw : max_width - 110),
-           y, kMenuText, 1);
+  if (heading_w + 10 + uw <= max_width) {
+    DrawText(line, tx + max_width - uw, y, kMenuText, 1);
+  } else {
+    y += 15;
+    line[FitText(line, max_width)] = 0;
+    DrawText(line, tx, y, kMenuText, 1);
+  }
   y += 13;
   if (!st.game_loaded) {
     WrapText(st.error[0] ? st.error : "Loading the game's achievements...",
@@ -3573,8 +3758,9 @@ static void DrawRaPage(void) {
     y += ih;
   }
   #undef RA_ITEM_H
-  WrapText("Up/Down: scroll   </>: page   A: select   B: back", tx,
-           y0 + panel_h - 14, max_width, 1, kMenuDim);
+  const char *foot = "Up/Down: scroll   </>: page   A: select   B: back";
+  if (TextWidth(foot, 1) > max_width) foot = "</>: page   A: select   B: back";
+  WrapText(foot, tx, y0 + panel_h - 14, max_width, 1, kMenuDim);
 }
 
 /* Unlock popup: slides up from the bottom edge (notices use the top) and
@@ -3665,9 +3851,10 @@ static void DrawOnlinePage(void) {
     int lx = DrawCheckbox(tx + 10, y, shared, cur == kOnlineShared ? kMenuHi : kMenuText);
     DrawText("Shared world (when you host)", lx, y, cur == kOnlineShared ? kMenuHi : kMenuText, 1);
     y += 12;
-    WrapText("Level progress, defeated enemies and taken items are shared "
-             "by everyone in the game.", tx + 10, y, max_width - 10, 2, kMenuDim);
-    y += 24;
+    /* Narrow (4:3) frames need a third line. */
+    y += 4 + kDkc1ModFontHeight *
+         WrapText("Level progress, defeated enemies and taken items are shared "
+                  "by everyone in the game.", tx + 10, y, max_width - 10, 3, kMenuDim);
     DrawPointer(cur == kOnlineHost, tx, y);
     DrawText("Host a game", tx + 10, y, cur == kOnlineHost ? kMenuHi : kMenuText, 1);
     y += 13;
@@ -3676,7 +3863,7 @@ static void DrawOnlinePage(void) {
     y += 15;
     if (s_online.message[0]) WrapText(s_online.message, tx, y, max_width, 2, kMenuErr);
     else WrapText("Up to 16 players. The host forwards its UDP port on the "
-                  "router; the others type its address.", tx, y, max_width, 2, kMenuDim);
+                  "router; the others type its address.", tx, y, max_width, 3, kMenuDim);
   } else {
     DrawPointer(cur == kOnlineSharedOn, tx, y);
     const uint32_t c = cur == kOnlineSharedOn ? kMenuHi : kMenuText;
@@ -3958,17 +4145,22 @@ static void DrawMenu(void) {
       y += 11;
     }
     const Mod *m = &s_mods[cur];
-    int fy = y0 + panel_h - 50;
-    FillRect(x0 + 4, fy - 4, panel_w - 8, 1, kMenuDim);
-    if (m->errored) {
-      WrapText(m->error, tx, fy, max_width, 3, kMenuErr);
-    } else {
-      char info[400];
-      snprintf(info, sizeof info, "%s%s%s%s%s", m->description,
-               m->author[0] ? "  Author: " : "", m->author,
-               m->version[0] ? "  v" : "", m->version);
-      WrapText(info, tx, fy, max_width, 3, kMenuDim);
+    char info[400];
+    snprintf(info, sizeof info, "%s%s%s%s%s", m->description,
+             m->author[0] ? "  Author: " : "", m->author,
+             m->version[0] ? "  v" : "", m->version);
+    const char *about = m->errored ? m->error : info;
+    /* The whole description, up to five lines, rising above the footer
+     * but never into the list. */
+    int lines = WrapText(about, 0, 0, max_width, 5, kWrapCount);
+    if (lines < 3) lines = 3;
+    int fy = y0 + panel_h - 20 - lines * kDkc1ModFontHeight;
+    if (fy < y + 6) {
+      fy = y + 6;
+      lines = (y0 + panel_h - 20 - fy) / kDkc1ModFontHeight;
     }
+    FillRect(x0 + 4, fy - 4, panel_w - 8, 1, kMenuDim);
+    WrapText(about, tx, fy, max_width, lines, m->errored ? kMenuErr : kMenuDim);
     WrapText("A: toggle   >: options   B: back", tx,
              y0 + panel_h - 14, max_width, 1, kMenuDim);
     return;
@@ -4021,7 +4213,7 @@ static bool OverlayNeeded(void) {
 static void DrawNotes(void) {
   int y = 4;
   for (int i = 0; i < kMaxNotes; i++) {
-    if (s_notes[i].frames <= 0) continue;
+    if (s_notes[i].frames <= 0 || !s_notes[i].text[0]) continue;
     const int tw = TextWidth(s_notes[i].text, 1);
     const int w = tw + 8 > s_canvas.w ? s_canvas.w : tw + 8;
     const int x = (s_canvas.w - w) / 2;
@@ -4034,8 +4226,33 @@ static void DrawNotes(void) {
   }
 }
 
+/* hud.footer(rows): keep a black strip under the picture for this frame.
+ * True when this display can show it. */
+static int L_Footer(lua_State *L) {
+  lua_Integer h = luaL_checkinteger(L, 1);
+  if (h < 0) h = 0;
+  if (h > kFooterMax) h = kFooterMax;
+  if (s_canvas.active && s_footer_ok && h > s_footer_h) {
+    for (size_t i = (size_t)s_footer_h * s_canvas.w; i < (size_t)h * s_canvas.w; i++)
+      s_footer_px[i] = 0xff000000u;
+    s_footer_h = (int)h;
+    s_footer_w = s_canvas.w;
+  }
+  lua_pushboolean(L, s_footer_ok);
+  return 1;
+}
+
+int Dkc1ModsFooter(const uint32_t **pixels, int *width) {
+  *pixels = s_footer_px;
+  *width = s_footer_w;
+  return s_footer_h;
+}
+
+void Dkc1ModsSetFooterSupported(bool supported) { s_footer_ok = supported; }
+
 static void DrawEverything(bool advance_notes) {
   s_canvas.active = true;
+  s_footer_h = 0;
   DrawGhosts();
   for (int i = 0; i < s_mod_count; i++) {
     Mod *m = &s_mods[i];
@@ -4070,7 +4287,7 @@ static bool BindCanvas(void) {
 void Dkc1ModsDrawOverlay(void) {
   s_clean_valid = false;
   s_sprite_count = 0;
-  if (!s_initialized || !OverlayNeeded() || !BindCanvas()) return;
+  if (!s_initialized || !OverlayNeeded() || !BindCanvas()) { s_footer_h = 0; return; }
   for (int y = 0; y < s_canvas.h; y++)
     memcpy(s_clean + (size_t)y * s_canvas.w * 4,
            s_canvas.px + (size_t)y * s_canvas.pitch, (size_t)s_canvas.w * 4);
@@ -4461,6 +4678,19 @@ void Dkc1ModsSetKeyboard(const uint8_t *state, int count) {
   memcpy(s_keys_prev, s_keys, sizeof s_keys);
   memset(s_keys, 0, sizeof s_keys);
   if (state) memcpy(s_keys, state, (size_t)(count < 512 ? count : 512));
+}
+
+static bool s_triggers[2]; /* L2, R2 */
+void Dkc1ModsSetTriggers(bool left, bool right) {
+  s_triggers[0] = left;
+  s_triggers[1] = right;
+}
+/* input.trigger("left" | "right"): L2 or R2 is held on a controller. The
+ * console pad had no such buttons, so they are free for mods to use. */
+static int L_Trigger(lua_State *L) {
+  static const char *const kSides[] = {"left", "right", NULL};
+  lua_pushboolean(L, s_triggers[luaL_checkoption(L, 1, NULL, kSides)]);
+  return 1;
 }
 
 static int CheckKey(lua_State *L) {
@@ -5030,12 +5260,13 @@ static void RegisterExtraApi(lua_State *L) {
   SetFuncs(L, "audio", kAudio);
   lua_getglobal(L, "input");
   static const luaL_Reg kInputExtra[] = {
-    {"key_down", L_KeyDown}, {"key_pressed", L_KeyPressed},
+    {"trigger", L_Trigger}, {"key_down", L_KeyDown}, {"key_pressed", L_KeyPressed},
     {"rumble", L_Rumble}, {NULL, NULL}};
   luaL_setfuncs(L, kInputExtra, 0);
   lua_pop(L, 1);
   lua_getglobal(L, "hud");
   static const luaL_Reg kHudExtra[] = {
+      {"footer", L_Footer},
     {"line", L_Line}, {"circle", L_Circle}, {"image_part", L_ImagePart},
     {NULL, NULL}};
   luaL_setfuncs(L, kHudExtra, 0);

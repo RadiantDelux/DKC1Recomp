@@ -15,7 +15,22 @@ void Dkc1GhostFree(void);
 bool Dkc1GhostBounds(uint16_t pose, int *x0, int *y0, int *x1, int *y1);
 
 /* Draws onto an XRGB8888 buffer. (x, y) is the actor position on screen;
- * kong 1 is Donkey, 2 Diddy; alpha 0..255. */
+ * alpha 0..255. palette is a palette pointer in bank $BC, as the game keeps
+ * them at $1AD3; 0 uses the leading Kong's own (kong 1 Donkey, 2 Diddy). */
 void Dkc1GhostDraw(uint8_t *pixels, size_t pitch, int width, int height,
                    int x, int y, uint16_t pose, bool facing_left, int kong,
-                   int alpha);
+                   uint16_t palette, int alpha);
+
+/* Character skins, for ghosts of players who wear one. A mod folder may hold
+ * ghosts.bin with its skins' pictures (tools/build_ghost_skins.py writes it);
+ * it is read whether or not the mod is enabled, so everyone who has the mod
+ * sees the skins. Returns how many skins the file added. */
+int Dkc1GhostSkinsLoad(const char *path);
+void Dkc1GhostSkinsFree(void);
+bool Dkc1GhostSkinBounds(const char *skin, uint16_t frame, int *x0, int *y0,
+                         int *x1, int *y1);
+/* False when we do not have that skin or picture. The colours are dimmed the
+ * way `palette` is dimmer than the Kong's daylight palette. */
+bool Dkc1GhostSkinDraw(uint8_t *pixels, size_t pitch, int width, int height,
+                       int x, int y, const char *skin, uint16_t frame,
+                       bool facing_left, int kong, uint16_t palette, int alpha);

@@ -34,8 +34,19 @@ game from power-on, and the scene never touches your saves. Options covers graph
 control remapping and gameplay settings, and the same pages are in the
 in-game menu. "Start menu at launch" under Gameplay turns it off. If you
 place your own Donkey Kong 64 (USA) ROM next to the DKC ROM, the menus use its
-wood textures, and its dancing menu font for the title and headings. See
-[start menu and DK64 menus](docs/DK64_MENUS.md).
+wood textures, and its dancing menu font for the title and headings; without
+it they use a free look-alike set (a 16-bit font drawn from Freckle Face and
+CC0 wood). See [start menu and DK64 menus](docs/DK64_MENUS.md). Options >
+Graphics > "Graphics API" picks OpenGL 3.3, Direct3D 11/12/9, OpenGL 2.1,
+OpenGL ES 2, Metal or Software, for old hardware too; see
+[graphics API selector](docs/GRAPHICS_API.md).
+
+Online, every ghost wears the character skin its player is using (with the
+`skin-pack` and `dixie-kong` mods, shared outside this repository), in all
+online modes. **Reset
+Game**, on the menu bar, restarts the game from power-on after a
+confirmation; in-game saves and the online session are kept. See
+[Lua mods and online play](docs/LUA_MODS.md).
 
 Starting with v0.0.12 on Windows, Candy's in-game saves persist across launches.
 See [save locations, recovery and validation](docs/INGAME_SAVES.md).

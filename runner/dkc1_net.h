@@ -15,6 +15,7 @@ enum {
   kDkc1NetMaxPlayers = 16,
   kDkc1NetNameMax = 15,
   kDkc1NetChatMax = 95,
+  kDkc1NetSkinMax = 23,
   kDkc1NetDefaultPort = 27615,
 };
 
@@ -25,6 +26,22 @@ typedef struct Dkc1NetPlayerState {
   uint8_t in_level;
   uint8_t facing_left;
   uint8_t kong; /* 1 Donkey, 2 Diddy */
+  /* The look, sent after the fields above; older builds ignore it.
+   * palette: the Kong's palette pointer in bank $BC (0: unknown).
+   * kong_dx/dy: where the Kong is drawn from, relative to x, y (on an animal
+   * buddy another actor draws him). */
+  uint16_t palette;
+  int16_t kong_dx, kong_dy;
+  /* What he rides: an animal buddy (behind him) or a mine cart (in front). */
+  uint8_t has_prop, prop_front, prop_flip;
+  uint16_t prop_pose, prop_palette;
+  int16_t prop_dx, prop_dy;
+  /* The character skin he wears ("" for none), its picture, and where that
+   * picture stands relative to the Kong, in screen pixels. */
+  char skin[kDkc1NetSkinMax + 1];
+  uint16_t skin_frame;
+  int16_t skin_dx, skin_dy;
+  uint8_t skin_flip;
 } Dkc1NetPlayerState;
 
 /* Shared world mode: what one player reports and what the host hands back.

@@ -14,7 +14,7 @@ static const struct { const char *name; size_t offset; } kFields[]={
   FIELD(crt.mask),FIELD(crt.mask_strength),FIELD(crt.glow),FIELD(crt.halation),FIELD(crt.curvature),
   FIELD(window_scale),FIELD(fullscreen),FIELD(aspect),FIELD(edge),FIELD(audio_enabled),
   FIELD(volume),FIELD(state_slot),FIELD(aquatic_fixes),
-  FIELD(launcher),FIELD(partner_celebration)
+  FIELD(launcher),FIELD(partner_celebration),FIELD(graphics_api)
 };
 #undef FIELD
 void Dkc1MacSaveGraphics(const Dkc1GraphicsSettings *s) {

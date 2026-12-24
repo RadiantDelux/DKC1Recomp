@@ -38,6 +38,11 @@ enum {
 enum {
   kHeaderSize = 6,
   kStatePayload = 11,
+  /* After it, the look: 20 fixed bytes, the first its version and the last
+   * the length of the skin id; with a skin, the id and 7 more bytes. */
+  kLookVersion = 1,
+  kLookFixed = 20,
+  kSkinFixed = 7,
   kMaxPacket = 512, /* the roster is 16 x 16 bytes */
   kHelloRetryFrames = 30,
   kConnectGiveUpFrames = 600,
@@ -317,6 +322,65 @@ static void HandleChat(int from, const uint8_t *p, size_t len, const uint8_t *ra
   PushEvent(kDkc1NetEventChat, from, text);
 }
 
+static size_t PutLook(uint8_t *p, const Dkc1NetPlayerState *st) {
+  p[0] = kLookVersion;
+  p[1] = (uint8_t)((st->has_prop ? 1 : 0) | (st->prop_front ? 2 : 0) |
+                   (st->prop_flip ? 4 : 0) | (st->skin_flip ? 8 : 0));
+  Put16(p + 2, st->palette);
+  Put16(p + 4, (uint16_t)st->kong_dx);
+  Put16(p + 6, (uint16_t)st->kong_dy);
+  Put16(p + 8, st->prop_pose);
+  Put16(p + 10, st->prop_palette);
+  Put16(p + 12, (uint16_t)st->prop_dx);
+  Put16(p + 14, (uint16_t)st->prop_dy);
+  memset(p + 16, 0, 3); /* reserved */
+  const size_t len = strlen(st->skin);
+  p[19] = (uint8_t)len;
+  size_t n = kLookFixed;
+  if (!len) return n;
+  memcpy(p + n, st->skin, len);
+  n += len;
+  Put16(p + n, st->skin_frame);
+  Put16(p + n + 2, (uint16_t)st->skin_dx);
+  Put16(p + n + 4, (uint16_t)st->skin_dy);
+  p[n + 6] = 0;
+  return n + kSkinFixed;
+}
+
+/* Whatever is missing or malformed leaves the plain Kong. */
+static void ParseLook(const uint8_t *p, size_t len, Dkc1NetPlayerState *st) {
+  st->palette = 0;
+  st->kong_dx = st->kong_dy = 0;
+  st->has_prop = 0;
+  st->skin[0] = 0;
+  if (len < kLookFixed || p[0] != kLookVersion) return;
+  st->has_prop = p[1] & 1;
+  st->prop_front = (p[1] >> 1) & 1;
+  st->prop_flip = (p[1] >> 2) & 1;
+  st->skin_flip = (p[1] >> 3) & 1;
+  st->palette = Get16(p + 2);
+  st->kong_dx = (int16_t)Get16(p + 4);
+  st->kong_dy = (int16_t)Get16(p + 6);
+  st->prop_pose = Get16(p + 8);
+  st->prop_palette = Get16(p + 10);
+  st->prop_dx = (int16_t)Get16(p + 12);
+  st->prop_dy = (int16_t)Get16(p + 14);
+  const size_t n = p[19];
+  if (!n || n > kDkc1NetSkinMax || len < kLookFixed + n + kSkinFixed) return;
+  for (size_t i = 0; i < n; i++) {
+    const uint8_t c = p[kLookFixed + i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '_' || c == '-'))
+      return;
+  }
+  memcpy(st->skin, p + kLookFixed, n);
+  st->skin[n] = 0;
+  const uint8_t *e = p + kLookFixed + n;
+  st->skin_frame = Get16(e);
+  st->skin_dx = (int16_t)Get16(e + 2);
+  st->skin_dy = (int16_t)Get16(e + 4);
+}
+
 static void HandleState(int from, const uint8_t *p, size_t len) {
   if (len < kStatePayload || from < 0 || from >= kDkc1NetMaxPlayers || from == s_session_net.local_id) return;
   Dkc1NetPeer *peer = &s_session_net.slots[from].peer;
@@ -328,6 +392,7 @@ static void HandleState(int from, const uint8_t *p, size_t len) {
   peer->state.in_level = p[8] & 1;
   peer->state.facing_left = (p[8] >> 1) & 1;
   peer->state.kong = p[9];
+  ParseLook(p + kStatePayload, len - kStatePayload, &peer->state);
   peer->has_state = true;
 }
 
@@ -606,7 +671,8 @@ void Dkc1NetTick(const Dkc1NetPlayerState *local) {
     p[n + 8] = (uint8_t)((local->in_level ? 1 : 0) | (local->facing_left ? 2 : 0));
     p[n + 9] = local->kong;
     p[n + 10] = 0;
-    Broadcast(p, n + kStatePayload, -1);
+    n += kStatePayload;
+    Broadcast(p, n + PutLook(p + n, local), -1);
   }
 }
 

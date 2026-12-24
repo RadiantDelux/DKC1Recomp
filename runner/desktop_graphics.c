@@ -18,4 +18,5 @@ void Dkc1GraphicsClamp(Dkc1GraphicsSettings *s) {
   s->state_slot=Clamp(s->state_slot,0,4);
   s->aquatic_fixes=Clamp(s->aquatic_fixes,0,1);
   s->launcher=!!s->launcher; s->partner_celebration=!!s->partner_celebration;
+  s->graphics_api=Clamp(s->graphics_api,0,kDkc1ApiCount-1);
 }

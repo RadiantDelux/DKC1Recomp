@@ -1,5 +1,6 @@
 #include "dkc1_ghost.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -127,20 +128,27 @@ bool Dkc1GhostBounds(uint16_t pose, int *x0, int *y0, int *x1, int *y1) {
   return true;
 }
 
-void Dkc1GhostDraw(uint8_t *pixels, size_t pitch, int width, int height,
-                   int x, int y, uint16_t pose, bool facing_left, int kong,
-                   int alpha) {
-  const Frame *f = Get(pose);
-  if (!f || alpha <= 0) return;
+static uint32_t Rgb(unsigned c) {
+  const unsigned r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+  return (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2);
+}
+
+/* Fifteen BGR555 colours from the ROM. palette: a pointer in bank $BC; 0 or a
+ * bad one gives the Kong's own. */
+static bool RomPalette(int kong, uint16_t palette, uint16_t out[15]) {
+  size_t at = kong == 2 ? kDiddyPalette : kDonkeyPalette;
+  if (palette >= 0x8000 && palette <= 0xffff - 30) at = 0x3c0000u | palette;
+  if (!s_rom || at + 30 > s_rom_size) return false;
+  for (int i = 0; i < 15; i++)
+    out[i] = (uint16_t)(s_rom[at + i * 2] | s_rom[at + i * 2 + 1] << 8);
+  return true;
+}
+
+static void Blit(uint8_t *pixels, size_t pitch, int width, int height, int x,
+                 int y, const Frame *f, bool flip, const uint32_t pal[16],
+                 int alpha) {
+  if (alpha <= 0) return;
   if (alpha > 255) alpha = 255;
-  const size_t pal_at = kong == 2 ? kDiddyPalette : kDonkeyPalette;
-  if (pal_at + 30 > s_rom_size) return;
-  uint32_t pal[16];
-  for (int i = 1; i < 16; i++) {
-    const unsigned c = s_rom[pal_at + (i - 1) * 2] | s_rom[pal_at + (i - 1) * 2 + 1] << 8;
-    const unsigned r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
-    pal[i] = (r << 3 | r >> 2) << 16 | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2);
-  }
   const unsigned a = (unsigned)alpha, inv = 255 - a;
   for (int fy = 0; fy < f->h; fy++) {
     const int sy = y + f->y0 + fy;
@@ -150,7 +158,7 @@ void Dkc1GhostDraw(uint8_t *pixels, size_t pitch, int width, int height,
       const uint8_t c = f->px[(size_t)fy * f->w + fx];
       if (!c) continue;
       /* A flipped sprite mirrors around the actor position. */
-      const int sx = facing_left ? x - (f->x0 + fx) - 1 : x + f->x0 + fx;
+      const int sx = flip ? x - (f->x0 + fx) - 1 : x + f->x0 + fx;
       if (sx < 0 || sx >= width) continue;
       const uint32_t s = pal[c], d = row[sx];
       const uint32_t r = (((s >> 16) & 255) * a + ((d >> 16) & 255) * inv) / 255;
@@ -159,4 +167,192 @@ void Dkc1GhostDraw(uint8_t *pixels, size_t pitch, int width, int height,
       row[sx] = (d & 0xff000000u) | r << 16 | g << 8 | b;
     }
   }
+}
+
+void Dkc1GhostDraw(uint8_t *pixels, size_t pitch, int width, int height,
+                   int x, int y, uint16_t pose, bool facing_left, int kong,
+                   uint16_t palette, int alpha) {
+  const Frame *f = Get(pose);
+  uint16_t raw[15];
+  uint32_t pal[16] = {0};
+  if (!f || !RomPalette(kong, palette, raw)) return;
+  for (int i = 0; i < 15; i++) pal[i + 1] = Rgb(raw[i]);
+  Blit(pixels, pitch, width, height, x, y, f, facing_left, pal, alpha);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Character skins                                                           */
+
+/* ghosts.bin, little-endian: "DKGS", version, reserved byte, u16 skin count;
+ * per skin: u8 id length, id, 15 x u16 BGR555 colours, u16 picture count;
+ * per picture, in ascending number: u16 number, i16 x0, i16 y0 (from the
+ * point the skin stands on), u8 width, u8 height, then the pixels, two to a
+ * byte, low nibble first, rows packed together. */
+typedef struct SkinFrame {
+  uint16_t number;
+  Frame frame;             /* px stays NULL until the picture is drawn */
+  const uint8_t *packed;
+} SkinFrame;
+typedef struct Skin {
+  char id[32];
+  uint16_t colours[15];
+  SkinFrame *frames;
+  int frame_count;
+} Skin;
+enum { kMaxSkinFiles = 16, kMaxSkins = 256, kMaxSkinFile = 64 << 20 };
+static uint8_t *s_skin_files[kMaxSkinFiles];
+static int s_skin_file_count;
+static Skin s_skins[kMaxSkins];
+static int s_skin_count;
+
+void Dkc1GhostSkinsFree(void) {
+  for (int i = 0; i < s_skin_count; i++) {
+    for (int k = 0; k < s_skins[i].frame_count; k++) free(s_skins[i].frames[k].frame.px);
+    free(s_skins[i].frames);
+  }
+  for (int i = 0; i < s_skin_file_count; i++) free(s_skin_files[i]);
+  memset(s_skins, 0, sizeof s_skins);
+  s_skin_count = s_skin_file_count = 0;
+}
+
+static Skin *FindSkin(const char *id) {
+  for (int i = 0; id && *id && i < s_skin_count; i++)
+    if (strcmp(s_skins[i].id, id) == 0) return &s_skins[i];
+  return NULL;
+}
+
+static unsigned U16(const uint8_t *p) { return p[0] | (unsigned)p[1] << 8; }
+
+int Dkc1GhostSkinsLoad(const char *path) {
+  if (s_skin_file_count == kMaxSkinFiles) return 0;
+  FILE *f = fopen(path, "rb");
+  if (!f) return 0;
+  fseek(f, 0, SEEK_END);
+  const long size = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  uint8_t *data = size > 8 && size <= kMaxSkinFile ? malloc((size_t)size) : NULL;
+  const bool ok = data && fread(data, 1, (size_t)size, f) == (size_t)size;
+  fclose(f);
+  if (!ok || memcmp(data, "DKGS", 4) != 0 || data[4] != 1) {
+    free(data);
+    return 0;
+  }
+  s_skin_files[s_skin_file_count++] = data;
+  const uint8_t *p = data + 8, *end = data + size;
+  int added = 0;
+  for (unsigned n = U16(data + 6); n > 0 && s_skin_count < kMaxSkins; n--) {
+    if (end - p < 1 || end - p < 1 + p[0] + 32) break;
+    const unsigned len = p[0];
+    if (!len || len >= sizeof s_skins[0].id) break;
+    Skin skin = {0};
+    memcpy(skin.id, p + 1, len);
+    p += 1 + len;
+    for (int i = 0; i < 15; i++, p += 2) skin.colours[i] = (uint16_t)U16(p);
+    const unsigned count = U16(p);
+    p += 2;
+    skin.frames = calloc(count ? count : 1, sizeof *skin.frames);
+    bool whole = skin.frames != NULL;
+    for (unsigned k = 0; whole && k < count; k++) {
+      if (end - p < 8) { whole = false; break; }
+      SkinFrame *sf = &skin.frames[k];
+      sf->number = (uint16_t)U16(p);
+      sf->frame.x0 = (int16_t)U16(p + 2);
+      sf->frame.y0 = (int16_t)U16(p + 4);
+      sf->frame.w = p[6];
+      sf->frame.h = p[7];
+      sf->packed = p + 8;
+      const size_t bytes = ((size_t)p[6] * p[7] + 1) / 2;
+      if ((size_t)(end - sf->packed) < bytes ||
+          (k && sf->number <= skin.frames[k - 1].number)) { whole = false; break; }
+      p = sf->packed + bytes;
+    }
+    if (!whole) { free(skin.frames); break; }
+    skin.frame_count = (int)count;
+    if (FindSkin(skin.id)) { free(skin.frames); continue; } /* first one wins */
+    s_skins[s_skin_count++] = skin;
+    added++;
+  }
+  return added;
+}
+
+static const Frame *SkinPicture(const Skin *skin, uint16_t number) {
+  int lo = 0, hi = skin->frame_count - 1;
+  while (lo <= hi) {
+    const int mid = (lo + hi) / 2;
+    SkinFrame *sf = &skin->frames[mid];
+    if (sf->number < number) lo = mid + 1;
+    else if (sf->number > number) hi = mid - 1;
+    else {
+      if (!sf->frame.px) {
+        const size_t n = (size_t)sf->frame.w * sf->frame.h;
+        sf->frame.px = malloc(n ? n : 1);
+        if (!sf->frame.px) return NULL;
+        for (size_t i = 0; i < n; i++)
+          sf->frame.px[i] = i & 1 ? sf->packed[i / 2] >> 4 : sf->packed[i / 2] & 15;
+      }
+      return &sf->frame;
+    }
+  }
+  return NULL;
+}
+
+bool Dkc1GhostSkinBounds(const char *id, uint16_t frame, int *x0, int *y0,
+                         int *x1, int *y1) {
+  const Skin *skin = FindSkin(id);
+  const Frame *f = skin ? SkinPicture(skin, frame) : NULL;
+  if (!f) return false;
+  *x0 = f->x0;
+  *y0 = f->y0;
+  *x1 = f->x0 + f->w;
+  *y1 = f->y0 + f->h;
+  return true;
+}
+
+/* How much dimmer the palette `now` is than `day`, per channel in 1/256. The
+ * same rule as the skin mods: overall brightness, plus a mild tint. */
+static void Dimming(const uint16_t day[15], const uint16_t now[15], int gain[3]) {
+  static const int kWeight[3] = {30, 59, 11};
+  int was[3] = {0}, is[3] = {0};
+  long all_was = 0, all_is = 0;
+  for (int i = 0; i < 15; i++)
+    for (int c = 0; c < 3; c++) {
+      was[c] += (day[i] >> (5 * c)) & 31;
+      is[c] += (now[i] >> (5 * c)) & 31;
+    }
+  for (int c = 0; c < 3; c++) {
+    all_was += (long)kWeight[c] * was[c];
+    all_is += (long)kWeight[c] * is[c];
+  }
+  const int overall = (int)(all_is * 256 / (all_was ? all_was : 1));
+  for (int c = 0; c < 3; c++) {
+    const int own = is[c] * 256 / (was[c] ? was[c] : 1);
+    const int low = overall * 3 / 4, high = overall * 5 / 4;
+    gain[c] = own < low ? low : own > high ? high : own;
+  }
+}
+
+bool Dkc1GhostSkinDraw(uint8_t *pixels, size_t pitch, int width, int height,
+                       int x, int y, const char *id, uint16_t frame,
+                       bool facing_left, int kong, uint16_t palette, int alpha) {
+  const Skin *skin = FindSkin(id);
+  const Frame *f = skin ? SkinPicture(skin, frame) : NULL;
+  if (!f) return false;
+  int gain[3] = {256, 256, 256};
+  uint16_t day[15], now[15];
+  /* $BC:849A and $BC:8422: the palettes of the Kong in front, in daylight. */
+  if (palette && RomPalette(kong, kong == 2 ? 0x8422 : 0x849a, day) &&
+      RomPalette(kong, palette, now))
+    Dimming(day, now, gain);
+  uint32_t pal[16] = {0};
+  for (int i = 0; i < 15; i++) {
+    unsigned c = 0;
+    for (int k = 0; k < 3; k++) {
+      int v = (((skin->colours[i] >> (5 * k)) & 31) * gain[k] + 128) / 256;
+      if (v > 31) v = 31;
+      c |= (unsigned)v << (5 * k);
+    }
+    pal[i + 1] = Rgb(c);
+  }
+  Blit(pixels, pitch, width, height, x, y, f, facing_left, pal, alpha);
+  return true;
 }

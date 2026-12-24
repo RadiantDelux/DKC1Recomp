@@ -30,3 +30,9 @@ contracts/promoted/
 *.z64
 *.v64
 Donkey Kong 64*.zip
+# Mods whose art comes from other games or real people: shared outside the
+# repository (docs/LUA_MODS.md, "Mods shipped separately").
+mods/skin-pack/
+mods/dixie-kong/
+mods/arctic-jungle/
+mods/dkc-golden/golden_banana.png
