@@ -280,6 +280,16 @@ class OnlineGameModeTests(unittest.TestCase):
         self.assertIn("e.player == 0", chat)
         self.assertIn("NetReceiveMode", chat)
 
+    def test_join_without_address_uses_the_game_mode_server(self):
+        self.assertIn('else if (strcmp(p, "server") == 0)', MODS)
+        self.assertIn(": game && game->server[0] ? game->server : \"\";", MODS)
+        self.assertIn("Dkc1NetJoin(address, s_net_name", MODS)
+        golden = (ROOT / "game_modes" / "dkc-golden" / "main.lua").read_text(encoding="utf-8")
+        header = golden.splitlines()[:10]
+        self.assertIn("-- server: 206.189.184.207", header)
+        # /gb join without an address goes to the same server.
+        self.assertIn('(nick == "dreamcast") and "206.189.184.207"', golden)
+
     def test_receiving_needs_a_local_game_mode_mod(self):
         body = function(MODS, "static void NetReceiveMode(")
         self.assertIn("m->game_mode", body)

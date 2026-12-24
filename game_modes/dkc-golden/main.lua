@@ -4,6 +4,7 @@
 -- version: 3.3
 -- incompatible: levelflow
 -- online: game mode
+-- server: 206.189.184.207
 
 local fmt = string.format
 local WHITE, BLACK, GOLD, RED, GREEN, BLUE = 0xffffff, 0x000000, 0xffd040, 0xff5050, 0x60e070, 0x50a0ff

@@ -204,6 +204,7 @@ typedef struct Mod {
   bool storage_loaded;
   bool classic_font;       /* hud.font("classic"): the old 6x10 font */
   char incompatible[128];
+  char server[128]; /* "-- server:" header: where Join goes with no address */
   bool game_mode;          /* "-- online: game mode": offered on the Online page */
   const char *builtin;     /* a built-in game mode's main.lua, else NULL */
   size_t builtin_size;
@@ -684,6 +685,8 @@ static void ReadHeader(Mod *m) {
       CopyString(m->incompatible, sizeof m->incompatible, clean);
     else if (strcmp(p, "version") == 0)
       CopyString(m->version, sizeof m->version, clean);
+    else if (strcmp(p, "server") == 0)
+      CopyString(m->server, sizeof m->server, clean);
     else if (strcmp(p, "online") == 0) {
       for (char *k = clean; *k; k++) *k = (char)tolower((unsigned char)*k);
       m->game_mode = strstr(clean, "game mode") != NULL;
@@ -3328,9 +3331,18 @@ static void OnlineInput(int action, int *cur) {
     }
   } else if (*cur == kOnlineJoin) {
     s_net_game_mode[0] = 0; /* the host says which */
-    if (!s_online.address[0]) {
+    /* No address typed: the chosen game mode's own server, if it names one. */
+    const Mod *game = OnlineModeMod();
+    const char *address = s_online.address[0] ? s_online.address
+                          : game && game->server[0] ? game->server : "";
+    if (!address[0]) {
       snprintf(s_online.message, sizeof s_online.message, "Type the host's address first");
-    } else if (Dkc1NetJoin(s_online.address, s_net_name, error, sizeof error)) {
+    } else if (Dkc1NetJoin(address, s_net_name, error, sizeof error)) {
+      if (!s_online.address[0]) {
+        char note[200];
+        snprintf(note, sizeof note, "Joining the %s server", game->name);
+        Dkc1ModsNotify(note);
+      }
       *cur = 0;
     } else {
       snprintf(s_online.message, sizeof s_online.message, "Cannot join: %s", error);

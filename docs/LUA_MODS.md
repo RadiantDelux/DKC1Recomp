@@ -63,6 +63,7 @@ Header (optional, in the first lines of `main.lua`):
 -- version: 1.0
 -- incompatible: physics
 -- online: game mode
+-- server: example.net
 ```
 
 `incompatible` is a list of tags separated by commas or spaces. Two mods
@@ -72,6 +73,11 @@ enable the second one.
 `online: game mode` marks a mod that is a game mode for online play. The
 Online page lists those mods under **Game mode**, next to the built-in DKC
 Golden Banana; see "Game modes" in the `net` section.
+
+`server` gives a game mode its own server. When that mode is chosen and the
+Online page's Address is empty, **Join** connects there (DKC Golden Banana
+names the Dreamcast server, the same one `/gb join` uses). A typed address
+always wins.
 
 ## Safety and errors
 

@@ -3,7 +3,7 @@
 Built into the game: on the in-game menu's Online page, set "Game mode" to DKC Golden Banana (Left/Right). Offline it starts at once; host with it and everyone who joins plays it too, with nothing to install. The golden banana is the game's own giant banana (sprite $74), recoloured gold from your ROM.
 Load a save file; the menu appears on the map (Up/Down, Left/Right, A on START): level, 3-10 minutes, 3-10 lives or Unlimited.
 Your Kong: pick Donkey Kong or Diddy Kong in the menu before each round (online every player picks his own with Left/Right). He is fixed until the round is over.
-Online: type /gb join (no address = the Dreamcast server), /gb name <name> to set your name. The first player in is the host: only the host sets the level, time and lives (others see his settings) and presses START, and the round then starts for everybody. Up to 16 players.
+Online: on the Online page leave Address empty and choose Join, or type /gb join (no address = the Dreamcast server), /gb name <name> to set your name. The first player in is the host: only the host sets the level, time and lives (others see his settings) and presses START, and the round then starts for everybody. Up to 16 players.
 
 Round
 - The level's original enemies are back (no DK barrels). A defeated one returns after 45 seconds. One golden banana on the floor at a random spot you can walk to.
