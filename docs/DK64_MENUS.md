@@ -131,8 +131,22 @@ Every page was captured at 342x224 and 256x224 with both art sets
   a local mock server (`DKC1_RA_HOST`, a stored mock token).
 - **Online:** the shared-world note and the 16-player note stopped
   mid-sentence in 4:3; they now take a third line.
-- **Mods:** the description stopped at "Author:"; it now takes up to five
-  lines, rising above the footer but never into the list.
+- **Mods:** the description stopped at "Author:"; it now has three lines
+  of its own and steps through longer ones (see below).
+
+**Long lists and long texts (2026-12-23).** The Mods page keeps three
+lines for the description above the footer and gives the list the rest:
+as many 11-pixel rows as fit (10 in the 224-line frame), scrolling with
+the cursor, with a scroll bar on the right when there are more mods. Texts
+that do not fit move so they can be read (`DrawMarquee`,
+`WrapTextPaged`): the chosen mod's name and the chosen achievement's title
+slide sideways, after a one-second wait, and back to the start; an
+achievement's description slides after its title; a description longer
+than three lines steps down a line every two seconds. They start again
+when the selection changes. The sliding text is clipped to its column
+(`s_clip_x0`/`s_clip_x1` in `BlendPixel`). Checked with 27 mods (15 test
+mods with long names and descriptions) and long achievement texts from the
+mock server, in 16:9 and 4:3 (`build/repros/marquee/`).
 
 `WrapText` returns the lines it used (and counts without drawing with
 `kWrapCount`), so the pages move the next row down by what was drawn.

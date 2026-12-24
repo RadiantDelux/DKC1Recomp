@@ -1278,8 +1278,12 @@ void Dkc1ModsOnStateLoaded(void) { Dkc1ModsLoadState(NULL); }
 
 /* Colours: 0xRRGGBB is opaque; hud.rgba() stores (255 - alpha) in the top
  * byte so plain hex literals never come out invisible. */
+/* Columns menu text may use while it slides (DrawMarquee); open otherwise. */
+static int s_clip_x0 = 0, s_clip_x1 = 1 << 30;
+
 static void BlendPixel(int x, int y, uint32_t color) {
   if (x < 0 || y < 0 || x >= s_canvas.w || y >= s_canvas.h + s_footer_h) return;
+  if (x < s_clip_x0 || x >= s_clip_x1) return;
   const uint32_t alpha = 255u - (color >> 24);
   if (!alpha) return;
   uint32_t *p = y >= s_canvas.h
@@ -3335,12 +3339,13 @@ static const uint32_t kMenuErr = 0x00ff6060u;
 /* Draws up to max_lines lines (none when color is kWrapCount) and returns
  * how many the text took. */
 static const uint32_t kWrapCount = 0xffffffffu;
-static int WrapText(const char *text, int x, int y, int max_width,
-                    int max_lines, uint32_t color) {
+/* As WrapText, leaving out the first `skip` lines; counts them too. */
+static int WrapTextFrom(const char *text, int x, int y, int max_width,
+                        int skip, int max_lines, uint32_t color) {
   char line[128];
   const char *p = text;
   int l = 0;
-  for (; l < max_lines && *p; l++) {
+  for (; l < skip + max_lines && *p; l++) {
     int n = FitText(p, max_width);
     if (p[n] && p[n] != '\n') {
       const int fit = n;
@@ -3350,11 +3355,98 @@ static int WrapText(const char *text, int x, int y, int max_width,
     if (n >= (int)sizeof line) n = (int)sizeof line - 1;
     memcpy(line, p, (size_t)n);
     line[n] = 0;
-    if (color != kWrapCount) DrawText(line, x, y + l * kDkc1ModFontHeight, color, 1);
+    if (color != kWrapCount && l >= skip)
+      DrawText(line, x, y + (l - skip) * kDkc1ModFontHeight, color, 1);
     p += n;
     while (*p == ' ') p++;
   }
   return l;
+}
+static int WrapText(const char *text, int x, int y, int max_width,
+                    int max_lines, uint32_t color) {
+  return WrapTextFrom(text, x, y, max_width, 0, max_lines, color);
+}
+
+/* Long menu texts move so they can be read: a line slides sideways, a
+ * paragraph steps through its lines. Each waits a second, moves, waits at
+ * the end and starts over; it starts from the beginning whenever the text
+ * shown there changes (another row selected). */
+enum { kMarqueeWait = 60, kMarqueeFramesPerPixel = 2, kPageFrames = 120 };
+static struct {
+  const void *key;
+  int index;
+  unsigned start;
+} s_marquee, s_page;
+
+static unsigned s_ui_tick; /* menu frames; DrawMenu counts them */
+
+static unsigned MotionTime(void *slot, const void *key, int index) {
+  struct { const void *key; int index; unsigned start; } *m = slot;
+  if (m->key != key || m->index != index) {
+    m->key = key;
+    m->index = index;
+    m->start = s_ui_tick;
+  }
+  return s_ui_tick - m->start;
+}
+
+/* Frames one slide of `text` takes in `width` (waits included); 0 when it
+ * fits. */
+static unsigned MarqueeCycle(const char *text, int width) {
+  const int over = TextWidth(text, 1) - width;
+  return over > 0 && width > 0
+      ? 2 * kMarqueeWait + (unsigned)over * kMarqueeFramesPerPixel : 0;
+}
+
+/* One line in `width` pixels, at frame t of its slide; t < 0 (or a text
+ * that fits) draws it still, cut to the width. */
+static void DrawMarqueeAt(const char *text, int x, int y, int width,
+                          uint32_t color, long t) {
+  char line[256];
+  const unsigned cycle = MarqueeCycle(text, width);
+  if (!cycle || t < 0) {
+    CopyString(line, sizeof line, text);
+    if (cycle) line[FitText(line, width)] = 0;
+    DrawText(line, x, y, color, 1);
+    return;
+  }
+  const int over = TextWidth(text, 1) - width;
+  const unsigned slide = (unsigned)over * kMarqueeFramesPerPixel;
+  t %= (long)cycle;
+  const int shift = t < kMarqueeWait ? 0
+                  : t < kMarqueeWait + (long)slide
+                      ? (int)((t - kMarqueeWait) / kMarqueeFramesPerPixel)
+                      : over;
+  const int x0 = s_clip_x0, x1 = s_clip_x1;
+  s_clip_x0 = x;
+  s_clip_x1 = x + width;
+  DrawText(text, x - shift, y, color, 1);
+  s_clip_x0 = x0;
+  s_clip_x1 = x1;
+}
+
+/* One line in `width` pixels. When it does not fit: cut while `active` is
+ * false, sliding when it is true (one sliding text at a time). */
+static void DrawMarquee(const char *text, int x, int y, int width,
+                        uint32_t color, bool active, const void *key, int index) {
+  DrawMarqueeAt(text, x, y, width, color,
+                active ? (long)MotionTime(&s_marquee, key, index) : -1);
+}
+
+/* A paragraph in `lines` lines; a longer one shows `lines` of them at a
+ * time and steps down one every two seconds, then starts over. */
+static void WrapTextPaged(const char *text, int x, int y, int max_width,
+                          int lines, uint32_t color, const void *key, int index) {
+  const int total = WrapText(text, 0, 0, max_width, 64, kWrapCount);
+  int skip = 0;
+  if (total > lines && lines > 0) {
+    const int steps = total - lines; /* positions after the first */
+    const unsigned cycle = (unsigned)(steps + 2) * kPageFrames;
+    const unsigned t = MotionTime(&s_page, key, index) % cycle;
+    skip = t < kPageFrames ? 0 : (int)(t / kPageFrames) - 1;
+    if (skip > steps) skip = steps;
+  }
+  WrapTextFrom(text, x, y, max_width, skip, lines, color);
 }
 
 /* "[x]" / "[ ]" with the mark slot as wide as an x, so names line up in
@@ -3701,9 +3793,7 @@ static void DrawRaPage(void) {
              tx, y, max_width, 2, st.error[0] ? kMenuErr : kMenuDim);
     y += 24;
   } else {
-    CopyString(line, sizeof line, st.game);
-    line[FitText(line, max_width)] = 0;
-    DrawText(line, tx, y, kMenuText, 1);
+    DrawMarquee(st.game, tx, y, max_width, kMenuText, false, &s_ra, 0);
     y += 12;
     snprintf(line, sizeof line, "%u of %u unlocked   %u of %u points%s",
              st.unlocked, st.total, st.points_unlocked, st.points_total,
@@ -3757,12 +3847,21 @@ static void DrawRaPage(void) {
           snprintf(pts, sizeof pts, "%u", r->points);
         const int pw = TextWidth(pts, 1);
         DrawText(pts, tx + max_width - pw, y + 1, r->unlocked ? kMenuHi : kMenuDim, 1);
-        CopyString(line, sizeof line, r->title);
-        line[FitText(line, text_w - pw - 6)] = 0;
-        DrawText(line, lx, y + 1, r->unlocked ? kMenuText : 0x00c8c8c8u, 1);
-        CopyString(line, sizeof line, r->description);
-        line[FitText(line, text_w)] = 0;
-        DrawText(line, lx, y + 13, kMenuDim, 1);
+        /* The chosen row's title and description slide when cut, one
+         * after the other. */
+        const int title_w = text_w - pw - 6;
+        const unsigned title_cycle = MarqueeCycle(r->title, title_w);
+        const unsigned about_cycle = MarqueeCycle(r->description, text_w);
+        long t_title = -1, t_about = -1;
+        if (selected && title_cycle + about_cycle) {
+          const long t = (long)(MotionTime(&s_marquee, s_ra.rows, i) %
+                                (title_cycle + about_cycle));
+          if (t < (long)title_cycle) t_title = t;
+          else t_about = t - (long)title_cycle;
+        }
+        DrawMarqueeAt(r->title, lx, y + 1, title_w,
+                      r->unlocked ? kMenuText : 0x00c8c8c8u, t_title);
+        DrawMarqueeAt(r->description, lx, y + 13, text_w, kMenuDim, t_about);
       }
     }
     y += ih;
@@ -4074,6 +4173,7 @@ static void DrawLauncherMain(void) {
 static void DrawMenu(void) {
   const int w = s_canvas.w, h = s_canvas.h;
   s_menu.tick++;
+  s_ui_tick++;
   if (s_menu.launcher) {
     if (s_launcher_live) FillRect(0, 0, w, h, 0x90000000u); /* dim the scene a little */
     else DrawBackdrop();
@@ -4148,11 +4248,21 @@ static void DrawMenu(void) {
                tx, y, max_width, 6, kMenuText);
       return;
     }
+    (void)rows;
+    /* The description keeps three lines above the footer (a longer one
+     * steps through its lines); the list gets the rest, as many rows as
+     * fit, and scrolls with the cursor, with a bar when it is longer. */
+    enum { kRowH = 11, kAboutLines = 3 };
+    const int fy = y0 + panel_h - 20 - kAboutLines * kDkc1ModFontHeight;
+    const int list_rows = (fy - 6 - y) / kRowH > 1 ? (fy - 6 - y) / kRowH : 1;
     const int cur = s_menu.cursor[kPageMods];
-    int first = cur - rows / 2;
-    if (first > s_mod_count - rows) first = s_mod_count - rows;
+    const bool bar = s_mod_count > list_rows;
+    const int list_w = bar ? max_width - 8 : max_width;
+    int first = cur - list_rows / 2;
+    if (first > s_mod_count - list_rows) first = s_mod_count - list_rows;
     if (first < 0) first = 0;
-    for (int i = first; i < s_mod_count && i < first + rows; i++) {
+    const int list_top = y;
+    for (int i = first; i < s_mod_count && i < first + list_rows; i++) {
       const Mod *m = &s_mods[i];
       const bool sel = cur == i;
       char label[160];
@@ -4161,9 +4271,17 @@ static void DrawMenu(void) {
       const uint32_t color = m->errored ? kMenuErr : sel ? kMenuHi : kMenuText;
       DrawPointer(sel, tx, y);
       const int lx = DrawCheckbox(tx + 10, y, m->enabled, color);
-      label[FitText(label, tx + max_width - lx)] = 0;
-      DrawText(label, lx, y, color, 1);
-      y += 11;
+      DrawMarquee(label, lx, y, tx + list_w - lx, color, sel, s_mods, i);
+      y += kRowH;
+    }
+    if (bar) {
+      const int track_h = list_rows * kRowH - 2;
+      int thumb_h = track_h * list_rows / s_mod_count;
+      if (thumb_h < 6) thumb_h = 6;
+      const int thumb_y = list_top + (track_h - thumb_h) * first /
+                                     (s_mod_count - list_rows);
+      FillRect(tx + max_width - 3, list_top, 3, track_h, 0x80000000u);
+      FillRect(tx + max_width - 3, thumb_y, 3, thumb_h, kMenuHi);
     }
     const Mod *m = &s_mods[cur];
     char info[400];
@@ -4171,17 +4289,9 @@ static void DrawMenu(void) {
              m->author[0] ? "  Author: " : "", m->author,
              m->version[0] ? "  v" : "", m->version);
     const char *about = m->errored ? m->error : info;
-    /* The whole description, up to five lines, rising above the footer
-     * but never into the list. */
-    int lines = WrapText(about, 0, 0, max_width, 5, kWrapCount);
-    if (lines < 3) lines = 3;
-    int fy = y0 + panel_h - 20 - lines * kDkc1ModFontHeight;
-    if (fy < y + 6) {
-      fy = y + 6;
-      lines = (y0 + panel_h - 20 - fy) / kDkc1ModFontHeight;
-    }
     FillRect(x0 + 4, fy - 4, panel_w - 8, 1, kMenuDim);
-    WrapText(about, tx, fy, max_width, lines, m->errored ? kMenuErr : kMenuDim);
+    WrapTextPaged(about, tx, fy, max_width, kAboutLines,
+                  m->errored ? kMenuErr : kMenuDim, s_mods, cur);
     WrapText("A: toggle   >: options   B: back", tx,
              y0 + panel_h - 14, max_width, 1, kMenuDim);
     return;

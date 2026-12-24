@@ -107,8 +107,32 @@ class MenuLayoutTests(unittest.TestCase):
         online = function(MODS, "static void DrawOnlinePage(void) {")
         self.assertIn('"by everyone in the game.", tx + 10, y, max_width - 10, 3, '
                       'kMenuDim);', online)
-        self.assertIn("int lines = WrapText(about, 0, 0, max_width, 5, kWrapCount);",
+        # The Mods description steps through its lines (ScrollingAndSlidingTests).
+        self.assertIn("static void WrapTextPaged(", MODS)
+
+
+class ScrollingAndSlidingTests(unittest.TestCase):
+    def test_mods_list_leaves_room_for_the_description_and_scrolls(self):
+        self.assertIn("const int fy = y0 + panel_h - 20 - kAboutLines * kDkc1ModFontHeight;",
                       MODS)
+        self.assertIn("const int list_rows = (fy - 6 - y) / kRowH", MODS)
+        self.assertIn("const bool bar = s_mod_count > list_rows;", MODS)
+        self.assertIn("DrawMarquee(label, lx, y, tx + list_w - lx, color, sel, s_mods, i);",
+                      MODS)
+        self.assertIn("WrapTextPaged(about, tx, fy, max_width, kAboutLines,", MODS)
+
+    def test_sliding_text_stays_inside_its_column(self):
+        blend = function(MODS, "static void BlendPixel(int x, int y, uint32_t color) {")
+        self.assertIn("if (x < s_clip_x0 || x >= s_clip_x1) return;", blend)
+        at = function(MODS, "static void DrawMarqueeAt(const char *text, int x, int y, int width,")
+        self.assertIn("s_clip_x0 = x;\n  s_clip_x1 = x + width;", at)
+        self.assertIn("s_clip_x0 = x0;\n  s_clip_x1 = x1;", at)
+
+    def test_achievement_title_and_description_slide_in_turn(self):
+        page = function(MODS, "static void DrawRaPage(void) {")
+        self.assertIn("if (t < (long)title_cycle) t_title = t;\n"
+                      "          else t_about = t - (long)title_cycle;", page)
+        self.assertNotIn("line[FitText(line, text_w)] = 0;", page)
 
 
 class ResetGameTests(unittest.TestCase):
