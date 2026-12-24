@@ -218,6 +218,9 @@ class OnlineGameModeTests(unittest.TestCase):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("cmake/embed_game_modes.cmake", cmake)
         self.assertIn("dkc1_game_modes.h", cmake)
+        # A removed mode file must rebuild the header: the file list is a dependency.
+        self.assertIn("file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dkc1_game_modes.list", cmake)
+        self.assertIn("DEPENDS cmake/embed_game_modes.cmake ${CMAKE_CURRENT_BINARY_DIR}/dkc1_game_modes.list", cmake)
         self.assertIn('#include "dkc1_game_modes.h"', MODS)
         self.assertIn("if (IsGameModeId(id)) continue;", MODS)
         load = function(MODS, "static bool ModLoad(Mod *m) {")

@@ -164,11 +164,16 @@ endif()
 file(GLOB DKC1_GAME_MODE_FILES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/game_modes/*/*.lua
     ${CMAKE_CURRENT_SOURCE_DIR}/game_modes/*/*.png)
+# The file list, rewritten only when it changes: a removed file then
+# rebuilds the header too (a deleted dependency alone would not).
+file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dkc1_game_modes.list
+    CONTENT "${DKC1_GAME_MODE_FILES}\n")
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dkc1_game_modes.h
     COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/game_modes
         -DOUT=${CMAKE_CURRENT_BINARY_DIR}/dkc1_game_modes.h
         -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_game_modes.cmake
-    DEPENDS cmake/embed_game_modes.cmake ${DKC1_GAME_MODE_FILES} VERBATIM)
+    DEPENDS cmake/embed_game_modes.cmake ${CMAKE_CURRENT_BINARY_DIR}/dkc1_game_modes.list
+        ${DKC1_GAME_MODE_FILES} VERBATIM)
 function(dkc1_enable_lua_mods target)
     if(DKC1_LUA_MODS)
         target_sources(${target} PRIVATE runner/dkc1_mods.c runner/dkc1_mods_vorbis.c
