@@ -32,6 +32,20 @@ class PartnerCelebrationTests(unittest.TestCase):
     def test_can_be_disabled(self):
         self.assertIn('getenv("DKC1_PARTNER_CELEBRATION")', hook_source())
 
+    def test_is_off_by_default(self):
+        graphics = (ROOT / "runner" / "desktop_graphics.c").read_text(encoding="utf-8")
+        self.assertIn(".partner_celebration_optin=0", graphics)
+        self.assertIn("s_partner_celebration = env && *env && env[0] != '0';",
+                      hook_source())
+
+    def test_partner_never_ends_the_scene(self):
+        """BE:8B31 ends the scene: twice for a bonus room, too early for K. Rool."""
+        guard = GAME[GAME.index("static void PartnerGuardScript("):
+                     GAME.index("static void Dkc1PartnerCelebration(")]
+        for call in ("0x8917", "0x8b73", "0x8b31", "0x8b0a"):
+            self.assertIn("case " + call, guard)
+        self.assertIn("PartnerGuardScript(partner);", hook_source())
+
     def test_writes_wram_only(self):
         src = hook_source()
         setter = GAME[GAME.index("static bool PartnerSetAnimation("):

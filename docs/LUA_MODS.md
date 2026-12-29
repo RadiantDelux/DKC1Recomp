@@ -359,6 +359,9 @@ reload) is ignored, as is the first half second in a room.
 | `net.name()` / `net.set_name(name)` | Your name (15 printable ASCII characters), sent when you host or join |
 | `net.players()` | List of `{id, name, me, in_level, level, area, x, y, kong, skin}`; `skin` is `nil` for the plain Kong |
 | `net.skin(kong, id, frame, x, y, flip)` | That Kong (`KONG_DONKEY` or `KONG_DIDDY`) is drawn this frame as picture `frame` of the skin `id`, standing at `x, y` in the game's 256-pixel view. The other players see it on our ghost. `net.skin(kong)` goes back to the plain Kong |
+| `net.screens(on)` | Show the other players' screens: with `true` this game receives them, and everybody in the session sends theirs |
+| `net.screen(id)` | `{age, lives, in_level}` of that player's screen (`age`: frames since it last changed), or `nil` |
+| `net.bots(count)` | Makes that many AI players run (0-15, 0 stops them): copies of the game without a window that join the session you are in, your own or somebody else's, as far as there are free places; hosts first when offline. They leave with you. Returns how many run, or `nil, reason`; without a count it only tells how many run. In them only the mod `ai-players` runs, with `bot.number`, `bot.owner` (the id of the player who added them) and `bot.enter(entrance, now)`, the level to play next; `bot.play(entrance, run, speed, slips)` enters a level and waits, `bot.go()` plays the run there, `bot.status()` tells how it goes. `<rom> --learn <entrance> <seconds> <seed> <file>` searches for a run (with 0 seconds it checks every one in the file); `DKC1_LEARN_FROM=<file>:<frame>` goes on from a known run, and `DKC1_LEARN_HIT=1` stops at a boss's next hit; `DKC1_LEARN_ALONG=<file>` looks for a quicker run along a known one, `DKC1_LEARN_GOAL=<x>,<y>` heads for a place; `--vary` with the same arguments looks for different ways through and adds them. A slip in `bot.play` is a life lost: back to the start, or to the middle once reached |
 
 **Skins on ghosts.** A ghost wears the character skin its player is using, in
 every online mode (plain ghosts, shared world, and modes made by mods). The
@@ -368,7 +371,19 @@ in the mod folder. That file is read even while the mod is disabled, so you
 see other players' skins without wearing one. Without the file, or with a
 skin you do not have, the ghost is the plain Kong. A ghost riding an animal
 buddy or a mine cart is drawn with it. After changing the pictures of
-`skin-pack` or `dixie-kong`, run `python tools/build_ghost_skins.py`.
+a skin mod, run `python tools/build_ghost_skins.py`. The skin mods
+(`skin-pack`, `dixie-kong`) hold character art and are not in this
+repository.
+
+**Player screens.** The small screens are not video. Each game sends where its
+view is and the pose, palette and place of every actor in it, 10 to 15 times a
+second, and small compressed pieces of the background when they first come
+into view (`runner/dkc1_screens.c`). The receiver draws the actors from its own
+ROM. A packet fits the protocol's 512 bytes; builds without player screens
+ignore it, and a host without them does not pass it on. `DKC1_NET_STATS=1`
+prints the traffic. With 16 players, 15 of them simulated from recorded play,
+the host sent about 0.45 MB/s of screens on top of about 0.9 MB/s of ghosts.
+Not shown: effects made only of loose sprites, and a partner Kong's skin.
 
 How it works:
 
@@ -457,6 +472,9 @@ Colours: `0xRRGGBB` is opaque. For transparency, build the colour with
 |---|---|
 | `hud.width()`, `hud.height()` | Canvas size |
 | `hud.footer(rows)` | Keep a black strip of up to 48 rows under the picture for this frame; call it in the HUD hook, then draw with `hud.rect`, `hud.pixel` and `hud.text` from y = 224 on. Nothing of the picture is covered. False when this display cannot show it |
+| `hud.sides(width, color, redraw)` | Keep strips left and right of the picture for this frame, `width` 1080ths of the window height wide. Without `redraw` they keep what was drawn last. Returns whether this display can show them, and whether to draw them now. The picture has the game's own 256 columns meanwhile |
+| `hud.target("left")`, `"right"`, or nothing | Which strip (1080 units high) `hud.*` draws on until the next call |
+| `hud.player_screen(id, x, y, w, h, light)` | Draws that player's screen at that size; `light` 0-255 dims it. False when there is none yet |
 | `hud.rect(x, y, w, h, color)` / `hud.rect_outline(...)` | Filled rectangle or just its outline |
 | `hud.pixel(x, y, color)` | One pixel |
 | `hud.text(text, x, y, color, scale, shadow)` | Text in the game's font (see below); `\n` breaks lines (10 px per line); returns the width |
@@ -537,11 +555,19 @@ the mod loads, the function gets the saved value once.
 | `infinite-lives.lua` | Single-file mod that writes memory |
 | `moon-jump.lua` | Reading the controller and moving the player (`set_actor`) |
 | `night-mode` | Tinting the palette with `ppu` |
+| `ai-players` | Computer players for your online game (`net.bots`), and how they play |
+| `player-screens` | Every online player's game in small screens on both sides of yours (`net.screens`, `hud.sides`) |
 | `_template` | Starting template |
 
 DKC Golden Banana is not an example mod any more: it is built in (see
 "Game modes" in the `net` section; its rules are in
 `game_modes/dkc-golden/README.md`).
+
+**On by default.** No mod is on until the player picks it; a build can list
+mods to enable before the first change in the Mods menu in `kDefaultMods`
+(`runner/dkc1_mods.c`). The `crash-bandicoot` mod is shipped separately: its
+pictures are made from the player's own Crash Bandicoot: The Huge Adventure
+ROM by `tools/crash_sprites/extract.py` and are git-ignored.
 
 **Mods shipped separately.** `skin-pack` (character skins drawn as the
 game's own sprites; L or L1 opens its menu), `dixie-kong` (Dixie Kong with

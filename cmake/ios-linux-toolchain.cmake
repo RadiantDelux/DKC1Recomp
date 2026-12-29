@@ -1,0 +1,42 @@
+# Cross-compiling the iOS app on Linux: the system clang and ld64.lld with the
+# iPhoneOS SDK that `xtool setup` extracts from Xcode. build_ios_linux.sh
+# passes the SDK as DKC1_IOS_SDK.
+set(CMAKE_SYSTEM_NAME iOS)
+set(CMAKE_SYSTEM_PROCESSOR arm64)
+set(CMAKE_OSX_ARCHITECTURES arm64)
+set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0)
+if(NOT DKC1_IOS_SDK)
+    set(DKC1_IOS_SDK "$ENV{DKC1_IOS_SDK}")
+endif()
+# CMake's compiler checks run in their own projects: hand the SDK on.
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES DKC1_IOS_SDK)
+if(NOT EXISTS "${DKC1_IOS_SDK}/SDKSettings.json")
+    message(FATAL_ERROR "DKC1_IOS_SDK must name an iPhoneOS.sdk folder")
+endif()
+set(CMAKE_OSX_SYSROOT "${DKC1_IOS_SDK}" CACHE PATH "" FORCE)
+set(CMAKE_SYSROOT "${DKC1_IOS_SDK}")
+
+set(_target arm64-apple-ios16.0)
+foreach(lang C CXX OBJC OBJCXX ASM)
+    set(CMAKE_${lang}_COMPILER_TARGET ${_target})
+endforeach()
+set(CMAKE_C_COMPILER clang)
+set(CMAKE_CXX_COMPILER clang++)
+set(CMAKE_OBJC_COMPILER clang)
+set(CMAKE_OBJCXX_COMPILER clang++)
+set(CMAKE_ASM_COMPILER clang)
+set(CMAKE_AR llvm-ar CACHE FILEPATH "")
+set(CMAKE_RANLIB llvm-ranlib CACHE FILEPATH "")
+set(CMAKE_STRIP llvm-strip CACHE FILEPATH "")
+set(CMAKE_INSTALL_NAME_TOOL llvm-install-name-tool CACHE FILEPATH "")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld")
+set(CMAKE_MODULE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+
+set(CMAKE_FIND_ROOT_PATH "${DKC1_IOS_SDK}")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+# No Xcode: never ask for a code-signing identity while building.
+set(CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED NO)

@@ -31,6 +31,10 @@ Exact revisions, uses and complete license texts are recorded under
     ([`third_party/menu-art/`](third_party/menu-art/README.md)). The metal
     straps and the arrow are drawn by the tool.
   No Donkey Kong 64 asset is stored in the repository or any build.
+- The touch controls' SNES pad pictures are cut by `tools/build_touch_art.py`
+  from the US (purple) SNES phone overlay of stunrelay's PocketArch,
+  Copyright (c) 2025 stunrelay, MIT License
+  ([`third_party/touch-art/`](third_party/touch-art/README.md)).
 - The desktop hosts include an unmodified subset of RetroAchievements'
   `rcheevos` v12.5.0 (MIT), commit `1433173220a7eaede6a9ed7a18e94117be1821e0`,
   in [`third_party/rcheevos/`](third_party/rcheevos/README.md) with its

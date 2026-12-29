@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Android app: SDL's activity running the SDL host (libmain.so).
+     Version fields are filled in by build_android_linux.sh. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.flat2vr.dkc1recomp"
+    android:installLocation="auto">
+
+    <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+
+    <!-- Online play. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Rumble on controllers and the phone. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:label="Banana Slamma"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="true"
+        android:appCategory="game"
+        android:isGame="true"
+        android:hardwareAccelerated="true"
+        android:extractNativeLibs="false"
+        android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        <activity
+            android:name=".DKC1Activity"
+            android:exported="true"
+            android:label="Banana Slamma"
+            android:screenOrientation="sensorLandscape"
+            android:launchMode="singleInstance"
+            android:alwaysRetainTaskState="true"
+            android:resizeableActivity="true"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

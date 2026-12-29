@@ -6,6 +6,7 @@
 #include "dkc1_wall_seams.h"
 #include "dkc1_shadow_window.h"
 #include "dkc1_ws_trace.h"
+#include "dkc1_game_hooks.h"
 
 #include "common_cpu_infra.h"
 #include "common_rtl.h"
@@ -146,6 +147,23 @@ static int Dkc1HudOamWriter(void) {
   return kHudWriterNone;
 }
 
+/* Slots drawn by the banana renderer (CODE_B8B9B5), for Dkc1GameBananas. */
+static uint8_t s_banana_oam_built[16];
+static uint8_t s_banana_oam_latched[16];
+void (*g_dkc1_line_drawn)(int line);
+
+int Dkc1GameBananas(int *x, int *y, int max) {
+  int n = 0;
+  for (int slot = 0; slot < 128 && n < max; slot++) {
+    if (!(s_banana_oam_latched[slot >> 3] & (1u << (slot & 7)))) continue;
+    const uint8_t *oam = g_ram + kHudOamShadowBase + slot * 4;
+    if (oam[1] >= 224) continue;
+    x[n] = oam[0];
+    y[n++] = oam[1];
+  }
+  return n;
+}
+
 static void Dkc1HudOamStore(uint32_t ram_off) {
   const uint32_t slot = (ram_off - kHudOamShadowBase) >> 2;
   if (slot >= 128)
@@ -174,6 +192,13 @@ static void Dkc1HudOamStore(uint32_t ram_off) {
   /* Last writer wins: a playfield store reclaims a former HUD slot. */
   const int writer = Dkc1HudOamWriter();
   const uint8_t bit = (uint8_t)(1u << (slot & 7));
+  if (g_dkc1_line_drawn) {
+    extern const char *g_last_recomp_func;
+    if (g_last_recomp_func && !strncmp(g_last_recomp_func, "CODE_B8B9B5", 11))
+      s_banana_oam_built[slot >> 3] |= bit;
+    else
+      s_banana_oam_built[slot >> 3] &= (uint8_t)~bit;
+  }
   if (writer != kHudWriterNone)
     s_hud_oam_built[slot >> 3] |= bit;
   else
@@ -236,6 +261,7 @@ static void Dkc1HudOamPublish(bool anchor_to_edges) {
 }
 
 static void Dkc1HudOamLatch(void) {
+  memcpy(s_banana_oam_latched, s_banana_oam_built, sizeof s_banana_oam_latched);
   memcpy(s_hud_oam_latched, s_hud_oam_built, sizeof s_hud_oam_latched);
   memcpy(s_hud_oam_center_latched, s_hud_oam_center_built,
          sizeof s_hud_oam_center_latched);
@@ -328,7 +354,18 @@ enum {
  * with $0579 bit $2000 set). If the leader leaves the pose (K. Rool's false
  * ending), the partner returns to follow state $02, whose own code parks it
  * again while bit $2000 is still set.
- * DKC1_PARTNER_CELEBRATION=0 turns it off; otherwise the desktop setting
+ *
+ * The scripts do more than pose. Donkey's and Diddy's both start the victory
+ * music (BE:8917), and at the end both call BE:8B31, which ENDS THE SCENE
+ * unless the Kong is in state $55. Only the leader may do that. A partner
+ * that did it too ended a bonus room twice (the second time $0565, the way
+ * back, was already cleared, and entrance 0 is Jungle Hijinxs), and ended
+ * K. Rool's false defeat, which the game keeps open with that very state $55:
+ * no fake credits and no last phase. So the partner's script skips the music
+ * and stops on its last picture before BE:8B31.
+ *
+ * Off by default: in the cartridge the partner stands still.
+ * DKC1_PARTNER_CELEBRATION=1 turns it on; otherwise the desktop setting
  * (Dkc1SetPartnerCelebration) decides. */
 static int s_partner_celebration = -1; /* -1: not decided yet */
 
@@ -390,10 +427,30 @@ static bool PartnerSetAnimation(uint32_t slot, uint16_t semantic) {
   return true;
 }
 
+/* Keeps a posing partner away from the calls in its script that belong to the
+ * leader. After a frame $116D points at the command that runs when the current
+ * picture's time is up; $81 is a call, with its 24-bit address. */
+static void PartnerGuardScript(uint32_t slot) {
+  const uint16_t at = PartnerWram16(0x116d + slot);
+  const uint8_t *next = RomPtr(0xbe0000 + at);
+  if (at < 0x8000 || at > 0xfffc || !next || next[0] != 0x81 || next[3] != 0xbe)
+    return;
+  switch (next[1] | (next[2] << 8)) {
+    case 0x8917:                                  /* victory music */
+    case 0x8b73:                                  /* failure music */
+      PartnerWriteWram16(0x116d + slot, (uint16_t)(at + 4));
+      break;
+    case 0x8b31:                                  /* ends the scene */
+    case 0x8b0a:                                  /* the leader's way out of $55 */
+      PartnerWriteWram16(0x1105 + slot, 0x4000);  /* hold this picture */
+      break;
+  }
+}
+
 static void Dkc1PartnerCelebration(void) {
   if (s_partner_celebration < 0) {
     const char *env = getenv("DKC1_PARTNER_CELEBRATION");
-    s_partner_celebration = !(env && env[0] == '0');
+    s_partner_celebration = env && *env && env[0] != '0';
   }
   if (!s_partner_celebration || g_ram[0x00d5] == 0) return;           /* not in a level */
   if ((PartnerWram16(0x0579) & 1) == 0) return;          /* one Kong only */
@@ -417,6 +474,10 @@ static void Dkc1PartnerCelebration(void) {
   const uint16_t partner_anim = PartnerKongAnim(partner);
 
   if (posing) {
+    if (partner_state == kKongStatePoseHold || partner_state == kKongStatePoseStand) {
+      if (partner_anim == leader_anim) PartnerGuardScript(partner);
+      return;
+    }
     const bool parked_by_game = partner_state == kKongStateParked &&
                                 (PartnerWram16(0x0579) & 0x2000) != 0;
     if (partner_state != kKongStateFollow &&
@@ -3348,6 +3409,7 @@ void Dkc1DrawPpuFrame(void) {
       g_ppu->renderFlags &= ~(uint32_t)kPpuRenderFlags_NewRenderer;
     ppu_runLine(g_ppu, line);
     g_ppu->renderFlags = render_flags;
+    if (g_dkc1_line_drawn) g_dkc1_line_drawn(line);
     if (extend_world) {
       for (int layer = 0; layer < 4; layer++)
         g_ppu->hScroll[layer] =

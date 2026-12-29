@@ -54,6 +54,16 @@ and grades wide margins at 81 columns; its default stays 342/43 columns.
 `grade_repeat(..., extra=81)` supports that trace geometry. Use the matching
 `--extra 81` for the existing transition and region comparison tools.
 
+## App icon from the ROM
+
+`python3 -I tools/build_app_icon.py --rom <rom> --headless build/linux/dkc1_snesrecomp_headless --out build/app-icon/AppIcon.png [--adaptive build/app-icon/AdaptiveIcon.png]`
+renders frame 7500 of `recipes/route_jungle.dks` and draws DK pose `$023C`
+(palette `$F9:B785`) on it: a 64-pixel square for the icon, 96 for Android's
+adaptive layer. `build_ios_linux.sh` and `build_android_linux.sh` run it when
+the ROM and the headless runner exist (`DKC1_ICON_ROM`, `DKC1_ICON_HEADLESS`;
+`DKC1_ICON_ROM=0` uses the committed fallback). Output is Nintendo art: it
+stays in `build/`.
+
 ## Build scripts (repo root)
 
 | script | purpose |
@@ -472,6 +482,15 @@ states after 1500 frames. Switches, all default-off:
 - `DKC1_MODS_CONSOLE="cmd;cmd"` plus `DKC1_MODS_CONSOLE_FRAME=N` now also work
   in the desktop host. They run console commands at host frame N and echo the
   console log to stderr as `[console]` lines.
+- `DKC1_NET_STATS=1`: prints online traffic (out, player screens, in) every
+  ten seconds, IP and UDP headers included.
+- AI players (desktop Linux/Windows; not on phones or macOS):
+  `<rom> --bot <n> <addr:port> <owner>` is the windowless copy `net.bots`
+  starts; `<rom> --learn <entrance> <seconds> <seed> <file>` (and `--vary`)
+  searches for runs, with `DKC1_LEARN_FROM=<file>:<frame>`,
+  `DKC1_LEARN_HIT=1`, `DKC1_LEARN_ALONG=<file>` and `DKC1_LEARN_GOAL=<x>,<y>`.
+  Each copy works in `<user dir>/ai-players/<n>` and never touches the
+  player's saves. See `docs/LUA_MODS.md`.
 - `DKC1_NET_HOST=<port>` / `DKC1_NET_JOIN=<addr[:port]>` /
   `DKC1_NET_NAME` / `DKC1_NET_SHARED=1` start online play at launch (desktop
   and headless; with `DKC1_SCRIPT` two headless runs can play the same route
@@ -504,9 +523,15 @@ states after 1500 frames. Switches, all default-off:
   scene run before choosing Play.
 - `DKC1_CAPTURE_TICKS=n,m` with `DKC1_CAPTURE_PREFIX` writes the presented
   image as PPM at host loop iterations, which keep counting while the menu
-  holds the game. With the OpenGL presenter it also writes `PREFIXwin_N.ppm`,
-  the window image (window-resolution overlay icons included).
+  holds the game. With the OpenGL 3.3 presenter or an SDL renderer it also
+  writes `PREFIXwin_N.ppm`, the window image (window-resolution overlay icons
+  and touch controls included).
   `DKC1_TEST_MAX_TICKS` quits after that many iterations.
+- `DKC1_TOUCH_TEST="TICK:EVENT:X:Y[:FINGER],..."` pushes finger events
+  (`d` down, `m` move, `u` up; X and Y as 0..1 of the window) at host loop
+  ticks; `DKC1_TOUCH_MOUSE=1` makes the mouse send finger events. Set
+  `GraphicsV1.touch_controls=1` in the scratch `linux.ini` to draw the pad
+  from the start. See `docs/TOUCH_CONTROLS.md`.
 
 Use `SDL_VIDEODRIVER=offscreen` and a scratch `DKC1_USER_DIR` for these runs.
 See `docs/RETROACHIEVEMENTS.md` for the mock-server test.
@@ -536,7 +561,7 @@ the paused local candidate bundle.
 - `DKC1_ASSIST_TEST_INPUT=<input file>`: default-off Mac-only host-action schedule using the existing hex/repetition format; masks 1=rewind, 2=fast-forward, 4=quick-save, 8=quick-load. It enables Assist only for that run. Save/load actions operate the normal quicksave path; do not use those bits against a tester's only state. `DKC1_ASSIST_TEST_LOG=<path>` optionally records host tick, host/guest frame, pops, and history depth. Gameplay playback stays independent and is abandoned after a rewind/load.
 - `DKC1_PAUSE_AFTER_FRAME=<positive host frame>`: default-off Mac exact-frame pause. Clears gameplay and host-action schedules and stops sound/rumble; preserves the actual submitted pixels for window capture. `DKC1_SAVESTATE_OUTPUT` also works at graceful Mac shutdown. Use private paths, not the user's normal slots.
 - `DKC1_PACING_LOG` adds `audio_ratio`, `audio_fill_average`, and `audio_target_frames`. Canonical production is unchanged; only mixed host PCM is resampled. `DKC1_SCANOUT_LOG` repeat goal 0 means unqualified/non-integer cadence using target timestamps; goals 1–4 are qualified divisors.
-- `DKC1_PARTNER_CELEBRATION=0`: turns off the partner celebration hook (on by default, not in the Dixie variant): the following Kong copies the leader's victory/failure pose instead of parking in state `$0C`. See `docs/PARTNER_CELEBRATION.md`.
+- `DKC1_PARTNER_CELEBRATION=1|0`: forces the partner celebration hook on or off (it is an option, off by default, not in the Dixie variant): the following Kong copies the leader's victory/failure pose instead of parking in state `$0C`. See `docs/PARTNER_CELEBRATION.md`.
 - `DKC1_FRAME_HASH_LOG=<path>`: headless only, default-off. Writes `<frame> <fnv1a64>` for the whole framebuffer every frame. Use it to prove a renderer change byte-identical on every frame, not just the last (see `docs/HOST_PACING.md` "PPU line renderer").
 - `DKC1_AUDIO_DEVICE_RATE=<8000-192000>`: SDL desktop host. Overrides the device rate, which otherwise is the default output's own rate, so the engine's band-limited resampler is the only conversion. 32040 reproduces the old path where SDL converted. The queue servo now changes the requested frame count instead of re-interpolating. See `docs/HOST_PACING.md` "Output resampling and CPU cost".
 - Flight bundles and post-failure input tails preserve both controllers as six-digit masks. The verifier accepts both historical three-digit and new six-digit masks. Existing bundle schema and hashes remain valid.

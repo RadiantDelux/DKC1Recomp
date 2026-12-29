@@ -17,6 +17,25 @@
 #include "dkc1_script.h"
 #include "dkc1_video.h"
 #include "dkc1_mods.h"
+#include "dkc1_touch.h"
+#include "dkc1_bots.h"
+/* The phones (iOS, Android; Android also defines __linux__) share the
+ * fullscreen, touch-first paths. */
+#if defined(DKC1_IOS) || defined(__ANDROID__)
+#define DKC1_MOBILE 1
+#endif
+/* The OpenGL presenter (windows_graphics.c): OpenGL 3.3 on Windows and
+ * Linux, OpenGL ES 3.0 on the phones. */
+#if defined(_WIN32) || defined(__linux__) || defined(DKC1_IOS)
+#define DKC1_GL_PRESENTER 1
+#endif
+#ifdef __ANDROID__
+#include "android/android_bridge.h"
+#endif
+#ifdef DKC1_IOS
+#include "ios/ios_safe_area.h"
+#include "windows_platform.h" /* shared OpenGL (ES) presenter entry points */
+#endif
 #include "dkc1_title_scene.h"
 #include <time.h>
 #include "dkc1_achievements.h"
@@ -298,6 +317,27 @@ static void RunMenuTestKeys(void) {
   }
 }
 
+/* SDL renderer presenters: the next presented image, read back as PPM. */
+static char s_renderer_capture[PATH_MAX];
+static void CaptureRendererOutput(void) {
+  if (!s_renderer_capture[0] || !s_renderer) return;
+  int w = 0, h = 0;
+  uint8_t *rgb = NULL;
+  if (SDL_GetRendererOutputSize(s_renderer, &w, &h) == 0 && w > 0 && h > 0)
+    rgb = malloc((size_t)w * h * 3);
+  if (rgb && SDL_RenderReadPixels(s_renderer, NULL, SDL_PIXELFORMAT_RGB24, rgb, w * 3) == 0) {
+    FILE *f = fopen(s_renderer_capture, "wb");
+    if (f) {
+      fprintf(f, "P6\n%d %d\n255\n", w, h);
+      fwrite(rgb, 1, (size_t)w * h * 3, f);
+      fclose(f);
+      fprintf(stderr, "[capture] %s\n", s_renderer_capture);
+    }
+  }
+  free(rgb);
+  s_renderer_capture[0] = 0;
+}
+
 static void CaptureTestFrame(void) {
   const char *max_ticks = getenv("DKC1_TEST_MAX_TICKS");
   if (max_ticks && *max_ticks && s_loop_tick >= atol(max_ticks)) s_running = 0;
@@ -324,12 +364,15 @@ static void CaptureTestFrame(void) {
     }
   fclose(f);
   fprintf(stderr, "[capture] %s\n", path);
-#if defined(_WIN32) || defined(__linux__)
+#ifdef DKC1_GL_PRESENTER
   if (s_gl_presenter) {
     snprintf(path, sizeof path, "%swin_%06ld.ppm", prefix, s_loop_tick);
     Dkc1WindowsGraphicsCaptureNext(path);
   }
 #endif
+  if (s_renderer && !s_gl_presenter && !s_metal_presenter_active)
+    snprintf(s_renderer_capture, sizeof s_renderer_capture, "%swin_%06ld.ppm", prefix,
+             s_loop_tick);
 }
 
 static void RunConsoleTestCommands(void) {
@@ -1104,7 +1147,11 @@ static const struct {
   const char *env;        /* DKC1_GRAPHICS_API name */
 } kApis[kDkc1ApiCount] = {
     [kDkc1ApiAuto] = {"Auto", NULL, "auto"},
+#ifdef DKC1_MOBILE
+    [kDkc1ApiOpenGl33] = {"OpenGL ES 3", NULL, "opengl33"},
+#else
     [kDkc1ApiOpenGl33] = {"OpenGL 3.3", NULL, "opengl33"},
+#endif
     [kDkc1ApiDirect3D11] = {"Direct3D 11", "direct3d11", "d3d11"},
     [kDkc1ApiDirect3D12] = {"Direct3D 12", "direct3d12", "d3d12"},
     [kDkc1ApiDirect3D9] = {"Direct3D 9", "direct3d", "d3d9"},
@@ -1131,7 +1178,7 @@ static bool SdlHasRenderDriver(const char *name) {
 static bool ApiAvailable(int api) {
   if (api == kDkc1ApiAuto) return true;
   if (api == kDkc1ApiOpenGl33) {
-#if defined(_WIN32) || defined(__linux__)
+#ifdef DKC1_GL_PRESENTER
     return true;
 #else
     return false;
@@ -1147,6 +1194,9 @@ static bool ApiAvailable(int api) {
 
 /* DKC1_GRAPHICS_API=name overrides the saved choice for this run. */
 static int RequestedApi(void) {
+#ifdef DKC1_MOBILE
+  return kDkc1ApiAuto; /* an older saved choice must not stick on a phone */
+#endif
   const char *env = getenv("DKC1_GRAPHICS_API");
   if (env && *env) {
     for (int i = 0; i < kDkc1ApiCount; i++)
@@ -1199,6 +1249,9 @@ static bool InitVideo(void) {
 #ifdef _WIN32
       | (want_gl33 ? SDL_WINDOW_OPENGL : 0)
       | (EnvironmentEnabled("DKC1_SMOKE_TEST_HIDDEN") ? SDL_WINDOW_HIDDEN : 0)
+#elif defined(DKC1_MOBILE)
+      | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS
+      | (want_gl33 ? SDL_WINDOW_OPENGL : 0)
 #elif defined(__linux__)
       | (want_gl33 ? SDL_WINDOW_OPENGL : 0)
 #endif
@@ -1208,7 +1261,7 @@ static bool InitVideo(void) {
 #ifdef _WIN32
   Dkc1WindowsAttach(s_window);
 #endif
-#if defined(_WIN32) || defined(__linux__)
+#ifdef DKC1_GL_PRESENTER
   if (want_gl33) {
     if (Dkc1WindowsGraphicsInit(s_window)) {
       s_gl_presenter = 1;
@@ -1245,6 +1298,8 @@ static bool InitVideo(void) {
   static const char *const kFallback[] = {
 #ifdef _WIN32
       "direct3d11", "direct3d", "opengl",
+#elif defined(DKC1_IOS)
+      "metal", "opengles2",
 #elif defined(__APPLE__)
       "metal", "opengl",
 #else
@@ -1300,6 +1355,8 @@ static void InitDisplayLink(void) {
   return; /* QPC owns emulation cadence; Windows uses the OpenGL presenter. */
 #elif defined(__linux__)
   return; /* CLOCK_MONOTONIC owns cadence; Linux presents with SDL_Renderer. */
+#elif defined(DKC1_IOS)
+  return; /* iOS presents with SDL's Metal renderer; mach time paces. */
 #else
   SDL_SysWMinfo window_info;
   SDL_VERSION(&window_info.version);
@@ -1366,7 +1423,10 @@ static double AutoNeededWidth(int w, int h) {
          kSnesPixelAspectNumerator;
 }
 
+static int s_sides_width; /* the source width to go back to; 0: no strips */
+
 static int AutoRenderWidth(void) {
+  if (s_sides_width) return kDkc1VideoNativeWidth;
   int w = 0, h = 0;
   if (s_gl_presenter)
     SDL_GL_GetDrawableSize(s_window, &w, &h);
@@ -1379,6 +1439,154 @@ static int AutoRenderWidth(void) {
   if (width < kDkc1VideoNativeWidth) width = kDkc1VideoNativeWidth;
   if (width > kDkc1VideoMaxWidth) width = kDkc1VideoMaxWidth;
   return width;
+}
+
+/* ---- Touch controls (dkc1_touch.c) --------------------------------------- */
+
+/* The surface the controls are laid out on: the GL drawable or the SDL
+ * renderer's output, in pixels. The Metal presenter has none (no touch). */
+static bool TouchOutputSize(int *w, int *h) {
+  *w = *h = 0;
+#ifdef DKC1_GL_PRESENTER
+  if (s_gl_presenter) {
+    SDL_GL_GetDrawableSize(s_window, w, h);
+    return *w > 0 && *h > 0;
+  }
+#endif
+  if (s_metal_presenter_active || !s_renderer) return false;
+  return SDL_GetRendererOutputSize(s_renderer, w, h) == 0 && *w > 0 && *h > 0;
+}
+
+/* Lays the controls out on a w x h pixel surface; on iOS they keep clear of
+ * the safe-area insets (points, scaled to the surface's pixels). */
+static void TouchLayout(int w, int h) {
+#ifdef DKC1_MOBILE
+  float inset[4];
+  int ww = 0, wh = 0;
+  SDL_GetWindowSize(s_window, &ww, &wh);
+#ifdef DKC1_IOS
+  const int have = Dkc1IosSafeAreaInsets(s_window, inset);
+#else
+  const int have = Dkc1AndroidSafeAreaInsets(inset);
+#endif
+  if (ww > 0 && wh > 0 && have) {
+    const float sx = (float)w / ww, sy = (float)h / wh;
+    Dkc1TouchSetInsets((int)lroundf(inset[0] * sx), (int)lroundf(inset[1] * sy),
+                       (int)lroundf(inset[2] * sx), (int)lroundf(inset[3] * sy));
+  }
+#endif
+  Dkc1TouchSetLayout(w, h);
+}
+
+static void TouchFinger(const SDL_TouchFingerEvent *f, Uint32 type) {
+  int w, h;
+  if (!TouchOutputSize(&w, &h)) return;
+  TouchLayout(w, h);
+  const float x = f->x * w, y = f->y * h;
+  const double t = f->timestamp / 1000.0;
+  if (type == SDL_FINGERDOWN) Dkc1TouchFingerDown((int64_t)f->fingerId, x, y, t);
+  else if (type == SDL_FINGERMOTION) Dkc1TouchFingerMove((int64_t)f->fingerId, x, y, t);
+  else Dkc1TouchFingerUp((int64_t)f->fingerId, x, y, t);
+}
+
+/* Tests: DKC1_TOUCH_TEST="TICK:EVENT:X:Y[:FINGER],..." pushes finger
+ * events at loop ticks (EVENT d down, m move, u up; X and Y 0..1 of the
+ * window; FINGER defaults to 1). Off unless set. */
+static void RunTouchTestEvents(void) {
+  const char *spec = getenv("DKC1_TOUCH_TEST");
+  if (!spec || !*spec) return;
+  for (const char *p = spec; *p;) {
+    long tick = 0, finger = 1;
+    char kind = 0;
+    float x = 0, y = 0;
+    const int got = sscanf(p, "%ld:%c:%f:%f:%ld", &tick, &kind, &x, &y, &finger);
+    if (got >= 4 && tick == s_loop_tick) {
+      SDL_Event e;
+      SDL_zero(e);
+      e.type = kind == 'd' ? SDL_FINGERDOWN : kind == 'u' ? SDL_FINGERUP : SDL_FINGERMOTION;
+      e.tfinger.timestamp = SDL_GetTicks();
+      e.tfinger.fingerId = finger;
+      e.tfinger.x = x;
+      e.tfinger.y = y;
+      e.tfinger.pressure = 1;
+      SDL_PushEvent(&e);
+    }
+    p += strcspn(p, ",");
+    if (*p == ',') p++;
+  }
+}
+
+/* With the overlay menu open the touch cross and buttons drive it: a new
+ * press of a direction moves, A accepts, B or Start goes back, MENU closes. */
+static void OverlayMenuInput(int action);
+static void TouchMenuStep(void) {
+  static uint32_t previous;
+  const uint32_t held = Dkc1TouchButtons();
+  const uint32_t pressed = held & ~previous;
+  previous = held;
+  if (!Dkc1ModMenuIsOpen()) return; /* in the game PollInput reads them */
+  if (Dkc1TouchTakeMenu()) {
+    OverlayMenuInput(kDkc1ModMenuBack);
+    return;
+  }
+  if (!pressed) return;
+  static const struct { uint32_t bit; int action; } map[] = {
+      {0x010, kDkc1ModMenuUp}, {0x020, kDkc1ModMenuDown}, {0x040, kDkc1ModMenuLeft},
+      {0x080, kDkc1ModMenuRight}, {0x100, kDkc1ModMenuAccept}, {0x001, kDkc1ModMenuBack},
+      {0x008, kDkc1ModMenuBack}};
+  for (size_t i = 0; i < sizeof map / sizeof *map; i++)
+    if (pressed & map[i].bit) {
+      OverlayMenuInput(map[i].action);
+      return;
+    }
+}
+
+/* SDL renderer path: one texture per picture, tinted by colour/alpha mod. */
+static SDL_Texture *s_touch_textures[kDkc1TouchImageCount];
+static SDL_Texture *TouchTexture(int image) {
+  if (s_touch_textures[image]) return s_touch_textures[image];
+  const Dkc1TouchImage *im = Dkc1TouchImageGet(image);
+  if (!im) return NULL;
+  SDL_Texture *t = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
+                                     SDL_TEXTUREACCESS_STATIC, im->w, im->h);
+  if (!t) return NULL;
+  SDL_UpdateTexture(t, NULL, im->px, im->w * 4);
+  SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+  SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+  s_touch_textures[image] = t;
+  return t;
+}
+
+static void DrawTouchRenderer(void) {
+  int w, h;
+  if (!TouchOutputSize(&w, &h)) return;
+  TouchLayout(w, h);
+  Dkc1TouchQuad q[kDkc1TouchMaxQuads];
+  const int n = Dkc1TouchQuads(q, kDkc1TouchMaxQuads);
+  if (!n) return;
+  int lw = 0, lh = 0;
+  SDL_RenderGetLogicalSize(s_renderer, &lw, &lh);
+  if (lw) SDL_RenderSetLogicalSize(s_renderer, 0, 0);
+  for (int i = 0; i < n; i++) {
+    SDL_Texture *t = TouchTexture(q[i].image);
+    const Dkc1TouchImage *im = Dkc1TouchImageGet(q[i].image);
+    if (!t || !im) continue;
+    SDL_SetTextureColorMod(t, (Uint8)(q[i].r * 255), (Uint8)(q[i].g * 255), (Uint8)(q[i].b * 255));
+    SDL_SetTextureAlphaMod(t, (Uint8)(q[i].alpha * 255));
+    const SDL_Rect src = {(int)(q[i].u0 * im->w), (int)(q[i].v0 * im->h),
+                          (int)((q[i].u1 - q[i].u0) * im->w), (int)((q[i].v1 - q[i].v0) * im->h)};
+    const SDL_FRect dst = {q[i].x0, q[i].y0, q[i].x1 - q[i].x0, q[i].y1 - q[i].y0};
+    SDL_RenderCopyF(s_renderer, t, &src, &dst);
+  }
+  if (lw) SDL_RenderSetLogicalSize(s_renderer, lw, lh);
+}
+
+static void FreeTouchTextures(void) {
+  for (int i = 0; i < kDkc1TouchImageCount; i++)
+    if (s_touch_textures[i]) {
+      SDL_DestroyTexture(s_touch_textures[i]);
+      s_touch_textures[i] = NULL;
+    }
 }
 
 /* Sharp bilinear: nearest-neighbour prescale by whole factors, then a linear
@@ -1447,11 +1655,12 @@ static void PreparePresentation(void) {
   const uint8_t *display=Dkc1DesktopColorFilterApply(&s_color_filter,s_pixels,
       s_display_pixels,(size_t)s_width*kDkc1VideoHeight);
   if (!display) display=s_pixels;
-#if defined(_WIN32) || defined(__linux__)
+#ifdef DKC1_GL_PRESENTER
   /* The flat OpenGL display draws overlay icons at window resolution; any
    * other path keeps them in the frame (applies from the next overlay). */
   Dkc1ModsSetHiresSprites(s_gl_presenter && s_graphics.display == kDkc1DisplayFlat);
   Dkc1ModsSetFooterSupported(s_gl_presenter);
+  Dkc1ModsSetSidesSupported(s_gl_presenter);
   FitWindowToFooter();
   if (s_gl_presenter) {
     const Dkc1OverlaySprite *overlay = NULL;
@@ -1470,6 +1679,10 @@ static void PreparePresentation(void) {
       n++;
     }
     Dkc1WindowsGraphicsSetSprites(sprites, n);
+    const uint32_t *side[2]; int side_height; uint32_t side_color, side_serial;
+    const int side_width = Dkc1ModsSides(side, &side_height, &side_color, &side_serial);
+    Dkc1WindowsGraphicsSetSides(side[0], side[1], side_width, side_height, side_color,
+                                side_serial);
     /* A mod's strip goes under the picture; both are fitted as one image. */
     static uint32_t tall[kDkc1VideoMaxWidth * (kDkc1VideoHeight + 48)];
     const uint32_t *footer; int footer_width, height = kDkc1VideoHeight;
@@ -1480,6 +1693,15 @@ static void PreparePresentation(void) {
       memcpy(tall + picture, footer, (size_t)s_width * rows * 4);
       display = (const uint8_t *)tall;
       height += rows;
+    }
+    {
+      Dkc1TouchQuad touch[kDkc1TouchMaxQuads];
+      int tw = 0, th = 0, tn = 0;
+      if (TouchOutputSize(&tw, &th)) {
+        TouchLayout(tw, th);
+        tn = Dkc1TouchQuads(touch, kDkc1TouchMaxQuads);
+      }
+      Dkc1WindowsGraphicsSetTouch(touch, tn, tw, th);
     }
     Dkc1WindowsGraphicsDraw((const uint32_t *)display,s_width,height,
                            PresentationWidth(),&s_graphics);
@@ -1548,10 +1770,12 @@ static void PreparePresentation(void) {
   }
   SDL_RenderClear(s_renderer);
   SDL_RenderCopy(s_renderer, source, NULL, destination_ptr);
+  DrawTouchRenderer();
+  CaptureRendererOutput();
 }
 
 static void SubmitPresentation(void) {
-#if defined(_WIN32) || defined(__linux__)
+#ifdef DKC1_GL_PRESENTER
   if (s_gl_presenter) {
     Dkc1WindowsGraphicsSwap();
     return;
@@ -1784,6 +2008,10 @@ static uint32_t PollInput(void) {
   /* Typing in the mod console must not move the Kong. */
   static const uint8_t kNoKeys[SDL_NUM_SCANCODES];
   if (Dkc1ModConsoleIsOpen()) keys = kNoKeys;
+  if (Dkc1TouchTakeMenu() && !s_input_release_gate) {
+    OpenOverlayMenu();
+    return 0;
+  }
   Dkc1GamepadState pads[2] = {0};
   const uint32_t button_masks[] = {
     kDkc1GamepadA, kDkc1GamepadB, kDkc1GamepadX, kDkc1GamepadY,
@@ -1858,6 +2086,10 @@ static uint32_t PollInput(void) {
   }
   uint32_t result=Dkc1RoutePlayerInputsWithBindings(keyboard,pads,count,
       s_controls.source,s_controls.deadzone,bindings);
+  /* Touch: a controller or game key hides Auto controls; MENU opens the
+   * overlay menu; the touch buttons belong to player 1. */
+  if (result || menu_buttons) Dkc1TouchOtherInput();
+  result |= Dkc1TouchButtons() & 0xFFF;
   if (s_input_release_gate) {
     if (!result && !s_host_actions) s_input_release_gate=0;
     s_host_actions=0; return 0;
@@ -2380,7 +2612,49 @@ static void UpdateAutoRenderWidth(void) {
   }
 }
 
+/* A mod's strips take the place of the wide margins: while they show, the
+ * picture has the game's own 256 columns. The chosen aspect is kept and comes
+ * back with the margins. A window too narrow for both grows when it can. */
+static void UpdateSides(void) {
+  static int missing, window_before;
+  const uint32_t *side[2]; int height; uint32_t color, serial;
+  const int side_width = s_gl_presenter ? Dkc1ModsSides(side, &height, &color, &serial) : 0;
+  if (side_width) {
+    missing = 0;
+    const bool first = !s_sides_width;
+    if (first || s_width != kDkc1VideoNativeWidth) {
+      s_sides_width = s_width;
+      if (s_width != kDkc1VideoNativeWidth) RebindRenderWidth(kDkc1VideoNativeWidth);
+    }
+    int w, h;
+    SDL_Rect usable;
+    SDL_GetWindowSize(s_window, &w, &h);
+    const int wanted = h * 4 / 3 + 2 * h * side_width / height;
+    if (first && !s_fullscreen && w < wanted &&
+        !(SDL_GetWindowFlags(s_window) &
+          (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED | SDL_WINDOW_FULLSCREEN_DESKTOP)) &&
+        SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(s_window), &usable) == 0) {
+      window_before = w;
+      SDL_SetWindowSize(s_window, wanted < usable.w ? wanted : usable.w, h);
+    }
+  } else if (s_sides_width && ++missing > 20) {
+    const int width = s_sides_width;
+    s_sides_width = 0;
+    RebindRenderWidth(s_aspect_auto ? AutoRenderWidth() : width);
+    if (window_before && !s_fullscreen) {
+      int w, h;
+      SDL_GetWindowSize(s_window, &w, &h);
+      SDL_SetWindowSize(s_window, window_before, h);
+    }
+    window_before = 0;
+  }
+}
+
 static void SetFullscreen(int fullscreen) {
+#ifdef DKC1_MOBILE
+  (void)fullscreen; /* always fullscreen */
+  return;
+#endif
   s_fullscreen = fullscreen != 0;
 #ifdef _WIN32
   /* The native menu bar would otherwise remain drawn across the top of the
@@ -2468,6 +2742,9 @@ static void ApplyVoiceVolumes(void) {
 
 void Dkc1MacApplyGraphics(Dkc1GraphicsSettings *settings) {
   Dkc1GraphicsSettings next=*settings; Dkc1GraphicsClamp(&next);
+#ifdef DKC1_MOBILE
+  next.fullscreen=1; /* a phone has no windowed mode */
+#endif
   if (!s_gl_presenter && !s_metal_presenter_active && (next.display || next.upscaler==kDkc1UpscalerReconstruct)) {
     next.display=0; next.upscaler=kDkc1UpscalerNearest;
     snprintf(s_status,sizeof s_status,"Reconstruct and CRT need the OpenGL or Metal presenter.");
@@ -2488,6 +2765,8 @@ void Dkc1MacApplyGraphics(Dkc1GraphicsSettings *settings) {
   if (audio_change) ResetAudioTimeline();
   ApplyVoiceVolumes();
   Dkc1ModsSetMessageStyle(s_graphics.messages);
+  Dkc1TouchSetMode(s_graphics.touch_controls);
+  Dkc1TouchSetOpacity(s_graphics.touch_opacity);
   Dkc1MacSaveGraphics(&s_graphics);
   Dkc1MacMetalPresenterSetGraphics(&s_graphics);
   if (s_texture) SDL_SetTextureScaleMode(s_texture,next.upscaler==kDkc1UpscalerNearest ? SDL_ScaleModeNearest : SDL_ScaleModeLinear);
@@ -2547,6 +2826,7 @@ enum {
   kSetDisplay, kSetUpscaler, kSetScreen, kSetAspect, kSetScale, kSetFullscreen,
   kSetApi, kSetAudio, kSetVolume, kSetMusic, kSetSfx,
   kSetKey0, kSetPad0 = kSetKey0 + 12, kSetResetControls = kSetPad0 + 12,
+  kSetTouch, kSetTouchOpacity,
   kSetPartner, kSetMessages, kSetLauncher, kSetSlot, kSetWall,
   kSetCount
 };
@@ -2575,6 +2855,9 @@ static void BuildSettingItems(void) {
       [kSetSfx] = {kDkc1SettingAudio, kDkc1SettingRange, "Effects volume", NULL, 0, 100, 5},
       [kSetResetControls] = {kDkc1SettingControls, kDkc1SettingAction,
                              "Reset player 1 to defaults"},
+      [kSetTouch] = {kDkc1SettingControls, kDkc1SettingChoice, "Touch controls", "Auto|On|Off"},
+      [kSetTouchOpacity] = {kDkc1SettingControls, kDkc1SettingRange, "Touch opacity", NULL,
+                            20, 100, 10},
       [kSetPartner] = {kDkc1SettingGameplay, kDkc1SettingChoice,
                        "Partner celebration", "Off|On"},
       [kSetMessages] = {kDkc1SettingGameplay, kDkc1SettingChoice,
@@ -2586,6 +2869,11 @@ static void BuildSettingItems(void) {
                     "Wall extrapolation (restart)", "Off|Experimental"},
   };
   memcpy(s_setting_items, fixed, sizeof fixed);
+#ifdef DKC1_MOBILE
+  /* No window on a phone: those rows are left out of the menu. */
+  s_setting_items[kSetScale].category = kDkc1SettingCategoryCount;
+  s_setting_items[kSetFullscreen].category = kDkc1SettingCategoryCount;
+#endif
   s_api_choices[0] = 0;
   s_api_menu_count = 0;
   for (int api = 0; api < kDkc1ApiCount; api++) {
@@ -2597,6 +2885,10 @@ static void BuildSettingItems(void) {
   }
   s_setting_items[kSetApi] = (Dkc1HostSetting){
       kDkc1SettingGraphics, kDkc1SettingChoice, "Graphics API (restart)", s_api_choices};
+#ifdef DKC1_MOBILE
+  /* Phones always use the OpenGL ES presenter (Auto): no API row. */
+  s_setting_items[kSetApi].category = kDkc1SettingCategoryCount;
+#endif
   for (int i = 0; i < 12; i++) {
     snprintf(s_setting_labels[i], sizeof s_setting_labels[i], "Key: %s", kBindingNames[i]);
     snprintf(s_setting_labels[12 + i], sizeof s_setting_labels[12 + i], "Pad: %s",
@@ -2625,8 +2917,10 @@ static int SettingGet(int i) {
     case kSetVolume: return g->volume;
     case kSetMusic: return g->music_volume;
     case kSetSfx: return g->sfx_volume;
-    case kSetPartner: return g->partner_celebration;
+    case kSetPartner: return g->partner_celebration_optin;
     case kSetMessages: return g->messages;
+    case kSetTouch: return g->touch_controls;
+    case kSetTouchOpacity: return g->touch_opacity;
     case kSetLauncher: return g->launcher;
     case kSetSlot: return g->state_slot + 1;
     case kSetWall: return g->aquatic_fixes;
@@ -2678,8 +2972,10 @@ static void SettingSet(int i, int v) {
     case kSetVolume: g.volume = v; break;
     case kSetMusic: g.music_volume = v; break;
     case kSetSfx: g.sfx_volume = v; break;
-    case kSetPartner: g.partner_celebration = v; Dkc1SetPartnerCelebration(v != 0); break;
+    case kSetPartner: g.partner_celebration_optin = v; Dkc1SetPartnerCelebration(v != 0); break;
     case kSetMessages: g.messages = v; break;
+    case kSetTouch: g.touch_controls = v; break;
+    case kSetTouchOpacity: g.touch_opacity = v; break;
     case kSetLauncher: g.launcher = v; break;
     case kSetSlot: g.state_slot = v - 1; break;
     case kSetWall: g.aquatic_fixes = v; break;
@@ -2797,7 +3093,7 @@ static void OverlayMenuInput(int action) {
 }
 
 static void OpenPauseMenu(int graphics_page) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(DKC1_IOS)
   (void)graphics_page;
   OpenOverlayMenu();
   return;
@@ -2815,7 +3111,7 @@ static void OpenPauseMenu(int graphics_page) {
   int resume=Dkc1MacShowPauseMenu(
 #ifdef _WIN32
       window.info.win.window,
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(DKC1_IOS)
       s_window,
 #else
       window.info.cocoa.window,
@@ -2918,7 +3214,7 @@ static void HandleKey(SDL_Keycode key, SDL_Keymod mod) {
       case SDLK_RIGHT: OverlayMenuInput(kDkc1ModMenuRight); return;
       case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE:
         OverlayMenuInput(kDkc1ModMenuAccept); return;
-      case SDLK_ESCAPE: case SDLK_BACKSPACE:
+      case SDLK_ESCAPE: case SDLK_BACKSPACE: case SDLK_AC_BACK:
         OverlayMenuInput(kDkc1ModMenuBack); return;
       default: break;
     }
@@ -2936,12 +3232,16 @@ static void HandleKey(SDL_Keycode key, SDL_Keymod mod) {
     /* Windows and macOS keep their native pause menu on Esc; Shift+Esc
      * opens the mods menu everywhere. */
     OpenOverlayMenu();
-  } else if (key == SDLK_ESCAPE) {
+  } else if (key == SDLK_ESCAPE || key == SDLK_AC_BACK) {
+#ifdef DKC1_MOBILE
+    OpenPauseMenu(0); /* Android's Back too: there is no window to leave */
+#else
     if (s_fullscreen) {
       SetFullscreen(0);
     } else {
       OpenPauseMenu(0);
     }
+#endif
   } else if (key == SDLK_F1) {
     Dkc1DebugSetProvenanceOverlay(!Dkc1DebugProvenanceOverlay());
   } else if (key == SDLK_F2) {
@@ -3178,6 +3478,8 @@ static void PollEvents(void) {
 #ifdef _WIN32
   Dkc1WindowsEvent(NULL);
 #endif
+  RunTouchTestEvents();
+  Dkc1TouchUpdate(SDL_GetTicks() / 1000.0);
   SDL_Event event;
   while (SDL_PollEvent(&event)) {
 #ifdef _WIN32
@@ -3186,6 +3488,17 @@ static void PollEvents(void) {
     switch (event.type) {
       case SDL_QUIT:
         s_running = 0;
+        break;
+      case SDL_APP_WILLENTERBACKGROUND:
+        /* Phones: the app may be suspended; stop sound and let go of any
+         * held touch. Saves were already written as the game made them. */
+        Dkc1TouchCancel();
+        StopControllerRumble();
+        if (s_audio_device) SDL_PauseAudioDevice(s_audio_device, 1);
+        break;
+      case SDL_APP_DIDENTERFOREGROUND:
+        ResetAudioTimeline();
+        s_reanchor_pacer = 1;
         break;
       case SDL_KEYDOWN:
         if (Dkc1ModMenuIsCapturing()) {
@@ -3225,6 +3538,11 @@ static void PollEvents(void) {
           }
         }
         break;
+      case SDL_FINGERDOWN:
+      case SDL_FINGERMOTION:
+      case SDL_FINGERUP:
+        TouchFinger(&event.tfinger, event.type);
+        break;
       case SDL_CONTROLLERDEVICEADDED:
         OpenFirstController();
         break;
@@ -3241,6 +3559,7 @@ static void PollEvents(void) {
                    event.window.event == SDL_WINDOWEVENT_MINIMIZED ||
                    event.window.event == SDL_WINDOWEVENT_HIDDEN) {
           Dkc1MacMetalPresenterSetActive(0);
+          Dkc1TouchCancel();
         }
         if (event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
             event.window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
@@ -3258,16 +3577,22 @@ static void PollEvents(void) {
       default:
         break;
     }
-  }  UpdateAutoRenderWidth();
+  }
+  UpdateAutoRenderWidth();
+  UpdateSides();
+  TouchMenuStep();
 }
 
 static void Cleanup(uint8_t *rom) {
+#if defined(DKC1_HAVE_LUA) && !defined(DKC1_MOBILE)
+  Dkc1BotsSet(0, NULL, 0);
+#endif
   Dkc1AchievementsShutdown();
   Dkc1ModsShutdown();
 #ifdef _WIN32
   Dkc1WindowsDetach();
   Dkc1WindowsGraphicsClose();
-#elif defined(__linux__)
+#elif defined(DKC1_GL_PRESENTER)
   if (s_gl_presenter)
     Dkc1WindowsGraphicsClose();
 #endif
@@ -3294,6 +3619,7 @@ static void Cleanup(uint8_t *rom) {
   Dkc1BabyKongUnload();
   if (s_audio_device)
     SDL_CloseAudioDevice(s_audio_device);
+  FreeTouchTextures();
   if (s_texture)
     SDL_DestroyTexture(s_texture);
   if (s_renderer)
@@ -3306,6 +3632,40 @@ static void Cleanup(uint8_t *rom) {
 
 int main(int argc, char **argv) {
   SDL_SetMainReady();
+#if defined(DKC1_HAVE_LUA) && !defined(DKC1_MOBILE)
+  if (Dkc1BotRequested(argc, argv)) return Dkc1BotMain(argc, argv);
+#endif
+#ifdef DKC1_IOS
+  /* Everything lives in the app's Documents folder, which the Files app
+   * shows ("On My iPhone > Banana Slamma"): the ROM goes there, and saves,
+   * settings and mods are kept there. */
+  {
+    static char documents[PATH_MAX];
+    const char *home = getenv("HOME");
+    snprintf(documents, sizeof documents, "%s/Documents", home ? home : ".");
+    setenv("DKC1_USER_DIR", documents, 0);
+  }
+#elif defined(__ANDROID__)
+  /* Saves, settings, the ROM copy and the player's mods live in the app's
+   * external files folder (Android/data/<package>/files, reachable over
+   * USB), or its internal folder when there is no external storage. */
+  {
+    const char *dir = SDL_AndroidGetExternalStoragePath();
+    if (!dir) dir = SDL_AndroidGetInternalStoragePath();
+    if (dir) setenv("DKC1_USER_DIR", dir, 0);
+  }
+  SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
+#ifdef DKC1_MOBILE
+  SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#ifdef DKC1_IOS
+  SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
+#endif
+  SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+  /* A phone shows the pad from the start (Auto still hides it while a
+   * controller plays). */
+  Dkc1TouchShow();
+#endif
   /* Optional Dixie Kong Country mod: when the persisted setting is on, this
    * stock build hands the session to the sibling variant executable before
    * SDL starts. */
@@ -3334,11 +3694,19 @@ int main(int argc, char **argv) {
    * the Cocoa video backend initializes so FULLSCREEN_DESKTOP uses the full
    * borderless drawable instead. */
   SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
+  /* Testing the touch controls without a touch screen: the mouse sends
+   * finger events (one finger). */
+  if (getenv("DKC1_TOUCH_MOUSE") && strcmp(getenv("DKC1_TOUCH_MOUSE"), "1") == 0)
+    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "1");
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
     fprintf(stderr, "SDL initialization failed: %s\n", SDL_GetError());
     return 3;
   }
-#ifdef __linux__
+#ifdef DKC1_MOBILE
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+#elif defined(__linux__)
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
@@ -3421,8 +3789,10 @@ int main(int argc, char **argv) {
 
   PrepareUserDirectory();
   Dkc1MacLoadGraphics(&s_graphics);
-  Dkc1SetPartnerCelebration(s_graphics.partner_celebration != 0);
+  Dkc1SetPartnerCelebration(s_graphics.partner_celebration_optin != 0);
   Dkc1ModsSetMessageStyle(s_graphics.messages);
+  Dkc1TouchSetMode(s_graphics.touch_controls);
+  Dkc1TouchSetOpacity(s_graphics.touch_opacity);
   Dkc1DesktopColorFilterInit(&s_color_filter,s_graphics.screen);
   const char *aspect = getenv("DKC1_ASPECT");
   const char *widescreen = getenv("DKC1_WIDESCREEN");
@@ -3438,6 +3808,14 @@ int main(int argc, char **argv) {
     Dkc1VideoSetAspect(s_graphics.aspect == kDkc1VideoAspectNative
                            ? kDkc1VideoAspectNative
                            : kDkc1VideoAspect16x9);
+#ifdef DKC1_MOBILE
+  /* A phone has no windowed mode: the picture always fits the screen, and
+   * fills its height with the automatic width unless 4:3 was chosen. */
+  s_fullscreen = 1;
+  s_graphics.fullscreen = 1;
+  if (!aspect && !widescreen && s_graphics.aspect != kDkc1VideoAspectNative)
+    s_aspect_auto = 1;
+#endif
   /* Auto starts at the 16:9 preset; the first window size settles it. */
   if (s_aspect_auto) {
     Dkc1VideoSetAspect(kDkc1VideoAspect16x9);
@@ -3498,9 +3876,15 @@ int main(int argc, char **argv) {
     if (n > 1 && (user_dir[n - 1] == '/' || user_dir[n - 1] == '\\'))
       user_dir[n - 1] = 0;
     snprintf(user_mods, sizeof user_mods, "%s/mods", user_dir);
+#ifdef __ANDROID__
+    /* The APK's mods, extracted by DKC1Activity at start. */
+    const char *base = Dkc1AndroidBundledDir();
+    snprintf(bundled, sizeof bundled, "%smods", base ? base : "./");
+#else
     char *base = SDL_GetBasePath();
     snprintf(bundled, sizeof bundled, "%smods", base ? base : "./");
     SDL_free(base);
+#endif
     Dkc1ModsConfig mods = {0};
     mods.mod_dirs[0] = user_mods;
     mods.mod_dirs[1] = bundled;
@@ -3536,6 +3920,11 @@ int main(int argc, char **argv) {
     mods.dk64_dirs[1] = user_dir;
     mods.dk64_dirs[2] = base_dir;
     mods.dk64_dir_count = 3;
+/* Phones cannot start copies of the app: no AI players there. */
+#if defined(DKC1_HAVE_LUA) && !defined(DKC1_MOBILE)
+    Dkc1BotsSetRom(rom_path);
+    mods.bots = Dkc1BotsSet;
+#endif
     Dkc1ModsInit(&mods);
     Dkc1AchievementsInit(user_dir);
   }

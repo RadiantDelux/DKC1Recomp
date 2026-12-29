@@ -39,3 +39,12 @@ bool Dkc1GhostSkinBounds(const char *skin, uint16_t frame, int *x0, int *y0,
 bool Dkc1GhostSkinDraw(uint8_t *pixels, size_t pitch, int width, int height,
                        int x, int y, const char *skin, uint16_t frame,
                        bool facing_left, int kong, uint16_t palette, int alpha);
+
+/* The same art at half size, for the player screens (dkc1_screens.h): onto a
+ * packed XRGB8888 picture; (x, y) is still in SNES pixels. The pose version
+ * draws any actor, with a palette pointer in bank $BC. */
+void Dkc1GhostDrawHalf(uint32_t *pixels, int width, int height, int x, int y,
+                       uint16_t pose, bool flip, uint16_t palette);
+bool Dkc1GhostSkinDrawHalf(uint32_t *pixels, int width, int height, int x, int y,
+                           const char *skin, uint16_t frame, bool flip, int kong,
+                           uint16_t palette);

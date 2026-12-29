@@ -18,7 +18,7 @@ uint8_t Dkc1DebugLayerMask(void);
 void Dkc1DebugSetProvenanceOverlay(int enabled);
 int Dkc1DebugProvenanceOverlay(void);
 
-/* The partner Kong joins victory and failure poses (on by default);
+/* The partner Kong joins victory and failure poses (off by default, as in the cartridge);
  * DKC1_PARTNER_CELEBRATION in the environment overrides it. */
 #include <stdbool.h>
 void Dkc1SetPartnerCelebration(bool enabled);

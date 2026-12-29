@@ -18,10 +18,14 @@ typedef struct Dkc1GraphicsSettings {
   int window_scale, fullscreen, aspect, edge;
   int audio_enabled, volume, state_slot;
   int aquatic_fixes;
-  int launcher, partner_celebration; /* start menu at launch, partner poses */
+  int launcher;            /* start menu at launch */
+  /* Partner poses; off, as in the cartridge. Its own name so that the "on"
+   * older versions saved for everybody is not read back. */
+  int partner_celebration_optin;
   int graphics_api;                  /* kDkc1Api* */
   int music_volume, sfx_volume;      /* 0..100, applied on top of volume */
   int messages;                      /* 0 normal, 1 compact, 2 hidden */
+  int touch_controls, touch_opacity; /* kDkc1Touch* (Auto/On/Off); 20..100 */
 } Dkc1GraphicsSettings;
 void Dkc1GraphicsDefault(Dkc1GraphicsSettings *s);
 void Dkc1GraphicsClamp(Dkc1GraphicsSettings *s);

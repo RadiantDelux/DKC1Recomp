@@ -1,4 +1,5 @@
-/* Linux implementation of the SDL host's platform UI contract.
+/* Linux (and iOS and Android, built with DKC1_IOS / __ANDROID__) implementation of the SDL host's
+ * platform UI contract.
  * Mac-prefixed entry points keep ABI compatibility with the shared SDL host,
  * as windows_platform.c does. There is no native menu bar or settings panel:
  * keyboard shortcuts and DKC1_* environment variables drive the host, and
@@ -9,6 +10,19 @@
 #include "macos_pause_menu.h"
 #include "macos_metal_presenter.h"
 #include <SDL.h>
+#if defined(DKC1_IOS) || defined(__ANDROID__)
+#define DKC1_MOBILE_PLATFORM 1
+#include <dirent.h>
+#endif
+#ifdef DKC1_IOS
+#include "ios/ios_file_picker.h"
+#define MobilePickFile Dkc1IosPickFile
+#define kMobileFolderHint "Files > On My iPhone > Banana Slamma"
+#elif defined(__ANDROID__)
+#include "android/android_bridge.h"
+#define MobilePickFile Dkc1AndroidPickFile
+#define kMobileFolderHint "the app's own storage"
+#endif
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,8 +125,8 @@ static const Field fields[] = {
     F(crt.mask), F(crt.mask_strength), F(crt.glow), F(crt.halation),
     F(crt.curvature), F(window_scale), F(fullscreen), F(aspect), F(edge),
     F(audio_enabled), F(volume), F(state_slot), F(aquatic_fixes), F(launcher),
-    F(partner_celebration), F(graphics_api), F(music_volume), F(sfx_volume),
-    F(messages)};
+    F(partner_celebration_optin), F(graphics_api), F(music_volume), F(sfx_volume),
+    F(messages), F(touch_controls), F(touch_opacity)};
 #undef F
 
 void Dkc1MacSaveGraphics(const Dkc1GraphicsSettings *s) {
@@ -194,6 +208,62 @@ static void ControlsIo(Dkc1Controls *c, int save) {
 void Dkc1MacSaveControls(const Dkc1Controls *c) { Dkc1Controls copy = *c; ControlsIo(&copy, 1); }
 void Dkc1MacLoadControls(Dkc1Controls *c) { Defaults(c); ControlsIo(c, 0); }
 
+#ifdef DKC1_MOBILE_PLATFORM
+/* ---- iOS and Android: the ROM is a file in the app's own folder (the host
+ * sets DKC1_USER_DIR to it). Any file there that verifies as the supported
+ * ROM is used; otherwise the system document picker copies one in. ----- */
+
+char *Dkc1MacChooseRom(void) {
+  char error[192];
+  size_t size;
+  char *saved = ReadPath("DKC1");
+  if (saved) {
+    uint8_t *rom = Dkc1ReadVerifiedRom(saved, &size, error, sizeof error);
+    if (rom) { free(rom); return saved; }
+    free(saved);
+    WritePath("DKC1", NULL);
+  }
+  const char *dir = getenv("DKC1_USER_DIR");
+  DIR *d = dir ? opendir(dir) : NULL;
+  struct dirent *entry;
+  while (d && (entry = readdir(d))) {
+    const char *name = entry->d_name;
+    const size_t n = strlen(name);
+    if (n < 5 || (SDL_strcasecmp(name + n - 4, ".sfc") && SDL_strcasecmp(name + n - 4, ".smc")))
+      continue;
+    char path[4096];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    uint8_t *rom = Dkc1ReadVerifiedRom(path, &size, error, sizeof error);
+    if (!rom) continue;
+    free(rom);
+    closedir(d);
+    WritePath("DKC1", path);
+    return strdup(path);
+  }
+  if (d) closedir(d);
+  /* None there yet: the system document browser picks one (the picked file
+   * is moved into Documents, so this happens once). */
+  const char *message =
+      "Choose your Donkey Kong Country (USA) v1.0 ROM (.sfc).\n\n"
+      "It is copied into " kMobileFolderHint ", so you only do this once.";
+  for (;;) {
+    const SDL_MessageBoxButtonData buttons[] = {
+      {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Choose ROM"},
+      {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Quit"},
+    };
+    const SDL_MessageBoxData box = {SDL_MESSAGEBOX_INFORMATION, NULL, "Banana Slamma",
+                                    message, 2, buttons, NULL};
+    int choice = 0;
+    if (SDL_ShowMessageBox(&box, &choice) != 0 || choice != 1) return NULL;
+    char *path = MobilePickFile(dir);
+    if (!path) continue;
+    uint8_t *rom = Dkc1ReadVerifiedRom(path, &size, error, sizeof error);
+    if (rom) { free(rom); WritePath("DKC1", path); return path; }
+    free(path);
+    message = error;
+  }
+}
+#else
 /* ---- File dialogs via zenity or kdialog, when installed ------------------- */
 
 static char *RunPicker(const char *command) {
@@ -258,6 +328,7 @@ char *Dkc1MacChooseRom(void) {
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Unsupported ROM", error, NULL);
   }
 }
+#endif /* DKC1_MOBILE_PLATFORM */
 
 char *Dkc1MacSavedBabyKongRom(void) { return ReadPath("DKC3"); }
 void Dkc1MacSetBabyKongRom(const char *p) { WritePath("DKC3", p); }
@@ -266,10 +337,14 @@ void Dkc1MacSetBabyKongEnabled(int enabled) { WriteInt("Mods", "BabyKong", enabl
 char *Dkc1MacSavedMsu1(void) { return ReadPath("MSU1"); }
 void Dkc1MacClearMsu1(void) { WritePath("MSU1", NULL); }
 char *Dkc1MacChooseMsu1(void) {
+#ifdef DKC1_MOBILE_PLATFORM
+  return NULL; /* no folder picker on iOS yet */
+#else
   /* Extracted folders only; .msu1/.zip archives need the Windows extractor. */
   char *out = PickFile("Choose extracted MSU-1 folder containing track-N.pcm", 1);
   if (out) WritePath("MSU1", out);
   return out;
+#endif
 }
 
 Dkc1MacFullscreenScaling Dkc1MacSavedFullscreenScaling(void) {

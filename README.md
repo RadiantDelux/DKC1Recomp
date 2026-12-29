@@ -22,8 +22,8 @@ the same verified clean DKC1 ROM supplies either variant. See
 [Dixie setup and tested scope](docs/DIXIE_MOD.md). The accompanying Mac download
 is the unchanged v0.0.9 build and does not include Dixie or the v0.0.12 save fix.
 
-The following Kong now joins the victory and failure poses instead of
-standing still; `DKC1_PARTNER_CELEBRATION=0` restores the stock behaviour.
+Partner celebration (the following Kong joins the victory and failure poses) is
+an option, off by default: in the original game the partner stands still.
 See [partner celebration](docs/PARTNER_CELEBRATION.md).
 
 The desktop builds open the Banana Slamma start menu before the game boots
@@ -46,6 +46,12 @@ Graphics > "Graphics API" picks OpenGL 3.3, Direct3D 11/12/9, OpenGL 2.1,
 OpenGL ES 2, Metal or Software, for old hardware too; see
 [graphics API selector](docs/GRAPHICS_API.md).
 
+The Linux and Windows hosts draw an SNES pad over the game on touch screens
+(groundwork for an Android build): a cross, the purple Y/B/A/X well, L, R,
+SELECT, START and a MENU button, from PocketArch's MIT-licensed overlay.
+Options > Controls > "Touch controls" (Auto, On, Off) and "Touch opacity" set
+them. See [touch controls](docs/TOUCH_CONTROLS.md).
+
 Online, every ghost wears the character skin its player is using (with the
 `skin-pack` and `dixie-kong` mods, shared outside this repository), in all
 online modes. **Reset
@@ -63,6 +69,10 @@ hold, Metal upscaling, stereo audio, controller support, ROM import and saves.
 The signed sideload IPA requires re-signing for the recipient's device.
 The release also retains the Windows v0.0.13 and Mac v0.0.9 downloads.
 See [iOS build instructions and validated scope](docs/IOS.md).
+
+An Android app (Android 7.0 or later, phones, tablets and TV boxes) is the
+same SDL host built with the NDK; `bash build_android_linux.sh` makes a
+signed APK on Linux without Gradle. See [Android](docs/ANDROID.md).
 
 ## Why this game is a strong recomp candidate
 

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(dkc1_port
-    VERSION 0.0.14
+    VERSION 0.1.0
     DESCRIPTION "Native PC recompilation of Donkey Kong Country"
     LANGUAGES C)
 
@@ -90,6 +90,11 @@ set(DKC1_RUNNER_SOURCES
     runner/dkc1_invariant_monitor.c
     runner/verified_rom.c)
 
+# SNES touch controls of the SDL hosts (docs/TOUCH_CONTROLS.md); the iOS
+# button model is shared.
+set(DKC1_TOUCH_SOURCES runner/dkc1_touch.c runner/dkc1_touch_art.c
+    runner/ios/ios_touch_button.c)
+
 # DKC1 supplies its own lightweight keybind/report host adapters. The shared
 # desktop implementations depend on the larger launcher/config UI used by
 # other games and are not part of either DKC1 frontend.
@@ -98,11 +103,7 @@ list(REMOVE_ITEM DKC1_ENGINE_SOURCES
     "${SNESRECOMP_ROOT}/runner/src/keybinds.c"
     "${SNESRECOMP_ROOT}/runner/src/host_report.c")
 
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-    include(cmake/ios.cmake)
-    return()
-endif()
-
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT ANDROID)
 add_executable(dkc1_snesrecomp_headless
     ${DKC1_ENGINE_SOURCES}
     ${DKC1_SNESRECOMP_GEN_SOURCES}
@@ -128,6 +129,7 @@ if(MSVC)
 endif()
 target_link_libraries(dkc1_snesrecomp_headless PRIVATE
     ${SNESRECOMP_RUNNER_LIBRARIES})
+endif()
 
 # Lua mods (docs/LUA_MODS.md). Lua 5.5.1 is bundled in third_party/lua and
 # built as a static library on every platform; DKC1_USE_SYSTEM_LUA links the
@@ -179,8 +181,8 @@ function(dkc1_enable_lua_mods target)
         target_sources(${target} PRIVATE runner/dkc1_mods.c runner/dkc1_mods_vorbis.c
             ${CMAKE_CURRENT_BINARY_DIR}/dkc1_game_modes.h
             runner/dkc1_spawn.c runner/dkc1_net.c runner/dkc1_coop_world.c runner/dkc1_ghost.c
-            runner/dkc1_game_font.c runner/dkc1_dk64_assets.c
-            runner/dkc1_menu_art.c)
+            runner/dkc1_screens.c runner/dkc1_menu_art.c
+            runner/dkc1_game_font.c runner/dkc1_dk64_assets.c)
         if(WIN32)
             target_link_libraries(${target} PRIVATE ws2_32)
         endif()
@@ -202,7 +204,9 @@ function(dkc1_bundle_mods target destination)
             VERBATIM)
     endif()
 endfunction()
-dkc1_enable_lua_mods(dkc1_snesrecomp_headless)
+if(TARGET dkc1_snesrecomp_headless)
+    dkc1_enable_lua_mods(dkc1_snesrecomp_headless)
+endif()
 
 # RetroAchievements for the desktop hosts (docs/RETROACHIEVEMENTS.md).
 # rcheevos is vendored in third_party/rcheevos. HTTP uses libcurl, or WinHTTP
@@ -247,6 +251,20 @@ function(dkc1_enable_achievements target)
     endif()
 endfunction()
 
+# iOS: the SDL host as an app bundle (docs/IOS.md, built on Linux by
+# build_ios_linux.sh). Nothing below this point applies to it.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    include(cmake/ios.cmake)
+    return()
+endif()
+
+# Android: the SDL host as libmain.so for SDL's Java activity (docs/ANDROID.md,
+# packaged into an APK by build_android_linux.sh). Nothing below applies.
+if(ANDROID)
+    include(cmake/android.cmake)
+    return()
+endif()
+
 if(APPLE)
     enable_language(OBJC)
     add_executable(test_macos_graphics tests/test_macos_graphics.m
@@ -279,8 +297,9 @@ if(APPLE)
         runner/macos_graphics.metal
         runner/macos_pause_menu.m
         runner/macos_controls.m
-        runner/sdl_host.c
+        runner/sdl_host.c runner/dkc1_bots.c runner/dkc1_bot_search.c
         runner/dkc1_title_scene.c
+        ${DKC1_TOUCH_SOURCES}
         runner/macos_metal_presenter.m
         runner/macos_file_picker.m)
     set_source_files_properties(runner/macos_graphics.metal PROPERTIES
@@ -351,7 +370,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         runner/linux_platform.c
         runner/windows_graphics.c
         ${CMAKE_CURRENT_BINARY_DIR}/windows_shaders.h
-        runner/sdl_host.c runner/dkc1_title_scene.c)
+        runner/sdl_host.c runner/dkc1_bots.c runner/dkc1_bot_search.c runner/dkc1_title_scene.c
+        ${DKC1_TOUCH_SOURCES})
     target_include_directories(dkc1_linux PRIVATE
         ${CMAKE_CURRENT_BINARY_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/runner
@@ -377,7 +397,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(WIN32)
-    set(DKC1_WINDOWS_HOST_SOURCES runner/headless_host.c runner/sdl_host.c
+    set(DKC1_WINDOWS_HOST_SOURCES runner/headless_host.c runner/sdl_host.c runner/dkc1_bots.c runner/dkc1_bot_search.c ${DKC1_TOUCH_SOURCES}
         runner/dkc1_title_scene.c
         runner/dkc1_haptics.c runner/dkc1_msu1.c runner/desktop_audio_rate.c
         runner/desktop_rewind.c runner/desktop_input.c runner/desktop_refresh.c

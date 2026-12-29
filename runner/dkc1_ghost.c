@@ -185,6 +185,41 @@ void Dkc1GhostDraw(uint8_t *pixels, size_t pitch, int width, int height,
   Blit(pixels, pitch, width, height, x, y, f, facing_left, pal, alpha);
 }
 
+/* Each pixel is the mean of the up to four it stands for; fewer than two and
+ * it stays clear. */
+static void BlitHalf(uint32_t *pixels, int width, int height, int x, int y,
+                     const Frame *f, bool flip, const uint32_t pal[16]) {
+  const int left = flip ? x - f->x0 - f->w : x + f->x0, top = y + f->y0;
+  for (int sy = top >> 1; sy <= (top + f->h - 1) >> 1; sy++) {
+    if (sy < 0 || sy >= height) continue;
+    for (int sx = left >> 1; sx <= (left + f->w - 1) >> 1; sx++) {
+      if (sx < 0 || sx >= width) continue;
+      unsigned r = 0, g = 0, b = 0, n = 0;
+      for (int k = 0; k < 4; k++) {
+        const int fy = sy * 2 + (k >> 1) - top;
+        int fx = sx * 2 + (k & 1) - left;
+        if (fx < 0 || fy < 0 || fx >= f->w || fy >= f->h) continue;
+        if (flip) fx = f->w - 1 - fx;
+        const uint8_t c = f->px[(size_t)fy * f->w + (size_t)fx];
+        if (!c) continue;
+        r += (pal[c] >> 16) & 255; g += (pal[c] >> 8) & 255; b += pal[c] & 255;
+        n++;
+      }
+      if (n >= 2) pixels[sy * width + sx] = (r / n) << 16 | (g / n) << 8 | (b / n);
+    }
+  }
+}
+
+void Dkc1GhostDrawHalf(uint32_t *pixels, int width, int height, int x, int y,
+                       uint16_t pose, bool flip, uint16_t palette) {
+  const Frame *f = Get(pose);
+  uint16_t raw[15];
+  uint32_t pal[16] = {0};
+  if (!f || palette < 0x8000 || !RomPalette(1, palette, raw)) return;
+  for (int i = 0; i < 15; i++) pal[i + 1] = Rgb(raw[i]);
+  BlitHalf(pixels, width, height, x, y, f, flip, pal);
+}
+
 /* ------------------------------------------------------------------------ */
 /* Character skins                                                           */
 
@@ -336,19 +371,18 @@ static void Dimming(const uint16_t day[15], const uint16_t now[15], int gain[3])
   }
 }
 
-bool Dkc1GhostSkinDraw(uint8_t *pixels, size_t pitch, int width, int height,
-                       int x, int y, const char *id, uint16_t frame,
-                       bool facing_left, int kong, uint16_t palette, int alpha) {
+static const Frame *SkinReady(const char *id, uint16_t frame, int kong,
+                              uint16_t palette, uint32_t pal[16]) {
   const Skin *skin = FindSkin(id);
   const Frame *f = skin ? SkinPicture(skin, frame) : NULL;
-  if (!f) return false;
+  if (!f) return NULL;
   int gain[3] = {256, 256, 256};
   uint16_t day[15], now[15];
   /* $BC:849A and $BC:8422: the palettes of the Kong in front, in daylight. */
   if (palette && RomPalette(kong, kong == 2 ? 0x8422 : 0x849a, day) &&
       RomPalette(kong, palette, now))
     Dimming(day, now, gain);
-  uint32_t pal[16] = {0};
+  pal[0] = 0;
   for (int i = 0; i < 15; i++) {
     unsigned c = 0;
     for (int k = 0; k < 3; k++) {
@@ -358,7 +392,26 @@ bool Dkc1GhostSkinDraw(uint8_t *pixels, size_t pitch, int width, int height,
     }
     pal[i + 1] = Rgb(c);
   }
+  return f;
+}
+
+bool Dkc1GhostSkinDraw(uint8_t *pixels, size_t pitch, int width, int height,
+                       int x, int y, const char *id, uint16_t frame,
+                       bool facing_left, int kong, uint16_t palette, int alpha) {
+  uint32_t pal[16];
+  const Frame *f = SkinReady(id, frame, kong, palette, pal);
+  if (!f) return false;
   Blit(pixels, pitch, width, height, x, y, f, facing_left, pal, alpha);
+  return true;
+}
+
+bool Dkc1GhostSkinDrawHalf(uint32_t *pixels, int width, int height, int x, int y,
+                           const char *id, uint16_t frame, bool flip, int kong,
+                           uint16_t palette) {
+  uint32_t pal[16];
+  const Frame *f = SkinReady(id, frame, kong, palette, pal);
+  if (!f) return false;
+  BlitHalf(pixels, width, height, x, y, f, flip, pal);
   return true;
 }
 

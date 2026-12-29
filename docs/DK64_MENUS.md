@@ -23,7 +23,7 @@ gains the same **Options** entry.
 Settings go through the host's own `Dkc1MacApplyGraphics` and
 `Dkc1MacSaveControls`, so they are saved in the same files the native menus
 use (`linux.ini`, `windows.ini`, macOS defaults). Two settings are new:
-`GraphicsV1.launcher` and `GraphicsV1.partner_celebration`, both on by
+`GraphicsV1.launcher` and `GraphicsV1.partner_celebration_optin`, on and off by
 default. Setting "Start menu at launch" to Off skips the menu on the next
 launch.
 

@@ -1,9 +1,27 @@
 # Partner celebration (2026-12-21)
 
 The following Kong now plays its own victory or failure pose with the Kong
-the player controls, instead of standing still. On by default in every host
-except the Dixie variant; `DKC1_PARTNER_CELEBRATION=0` restores the stock
-behaviour.
+the player controls, instead of standing still. Off by default (stock
+behaviour); the "Partner celebration" setting or `DKC1_PARTNER_CELEBRATION=1`
+turns it on. Not in the Dixie variant.
+
+## Fixed on 2026-12-28: scenes ended by the partner
+
+Until then it was on by default, and the partner ran the leader's whole script.
+Both victory scripts end with a call to `BE:8B31`, which ends the scene unless
+the Kong is in state `$55`.
+
+- Bonus rooms: the room was left twice when the partner's dance ended before the
+  leader's exit was done (Diddy leading). `B8:83F9` reads the way back from
+  `$0565` and clears it, so the second time it was 0, and `C0:82AE` turns
+  entrance 0 into `$16`, Jungle Hijinxs.
+- K. Rool: for the false defeat (`$1E2B`=3) the leader gets state `$55` so that
+  the scene stays open for the fake credits and the last phase. The partner got
+  `$11`, and his call left the arena.
+
+Now `PartnerGuardScript` skips the music calls (`BE:8917`, `BE:8B73`) in the
+partner's script and holds his last picture before `BE:8B31`/`BE:8B0A`. The
+setting is saved under a new name, so an old stored "on" is not read back.
 
 ## What the cartridge does
 
@@ -80,6 +98,4 @@ scratchpad, not committed.
 
 ## Not yet validated
 
-A real boss win, K. Rool's false ending and Tanked Up Trouble running dry
-were not reached by automation; the scripted boss attempts lost both Kongs.
-They need a visible play-through.
+Tanked Up Trouble running dry was not reached by automation.

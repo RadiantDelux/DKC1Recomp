@@ -1,6 +1,99 @@
-# Native iPhone and iPad build
+# iPhone and iPad build
 
-The UIKit frontend uses the shared statically compiled game/runtime. It renders
+The iOS app is the same SDL host as the Linux and Windows builds
+(`runner/sdl_host.c`, target `dkc1_ios` in `cmake/ios.cmake`). It has the
+start menu, Options, Lua mods, game modes, online play, and the SNES touch
+pad ([touch controls](TOUCH_CONTROLS.md)). SDL2 is built statically for iOS.
+The OpenGL presenter of the Linux and Windows builds (`runner/windows_graphics.c`)
+presents the frame on OpenGL ES 3.0, so the CRT, CRT-Lottes, CRT-Hyllian and
+reconstruct filters work as on the desktop; if ES 3.0 cannot start, SDL's
+Metal renderer presents without them. It targets iOS 16 or later, landscape
+only, always full screen: the Graphics options have no window scale or full
+screen rows, and applying any option keeps the picture filling the screen.
+
+Not in it yet: RetroAchievements (the desktop hosts use libcurl) and an
+MSU-1 folder picker.
+
+## Building on Linux with xtool
+
+[xtool](https://github.com/xtool-org/xtool) extracts the iPhoneOS SDK from
+Xcode on Linux. The build then uses the system clang and `ld64.lld`.
+
+1. Download Xcode (`.xip`) from developer.apple.com with an Apple ID, and
+   the xtool AppImage from its GitHub releases.
+2. Extract the SDK; this needs no sign-in:
+
+```bash
+xtool sdk build ~/Descargas/Xcode_27.1.xip build/ios-sdk
+```
+
+   (`xtool setup` does the same for Swift development; it also needs Swift
+   6.4 and an Apple ID sign-in.)
+3. Build:
+
+```bash
+bash build_ios_linux.sh
+```
+
+The script finds the SDK under `build/ios-sdk`, `~/.swiftpm/swift-sdks` or
+the xtool folders.
+`DKC1_IOS_SDK=/path/to/iPhoneOS.sdk` names it instead. Outputs:
+- `build/ios-linux/DKC1Recomp.app`;
+- `build/DKC1Recomp-ios-unsigned.ipa`, to sign and install with xtool,
+  AltStore, Sideloadly or similar.
+
+**App icon.** Both scripts draw the icon from the ROM with
+`tools/build_app_icon.py`: Donkey Kong beating his chest on the Jungle
+Hijinxs path (the background is a frame the Linux headless runner renders).
+It needs `Donkey Kong Country (USA).sfc` in the repository root (or
+`DKC1_ICON_ROM=/path/to/rom`) and `build/linux/dkc1_snesrecomp_headless`
+(or `DKC1_ICON_HEADLESS`). The result goes to `build/app-icon/`, which is
+never committed, because the art is Nintendo's. Without them, or with
+`DKC1_ICON_ROM=0`, the committed fallback in `assets/ios` is used.
+
+The IPA carries only the mods the repository ships; mods kept out of it are
+left out. It holds no ROM and no saves.
+
+On a Mac, `bash build_ios.sh iphoneos` builds the same target with Xcode.
+
+## iOS 27 and UIKit scenes
+
+iOS 27 terminates an app that has not adopted the UIScene lifecycle when its
+binary records the iOS 27 SDK or newer (the crash report shows
+`_UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`, EXC_BREAKPOINT,
+right after `SDL_UIKitRunApp`). SDL2 has no scene support, so `cmake/ios.cmake`
+links with `-platform_version ios 16.0 18.0` and the binary records SDK 18.0
+(check with `llvm-objdump --macho --private-headers`, LC_BUILD_VERSION). The
+cache variable `DKC1_IOS_LINKED_SDK_VERSION` sets the value; an empty value
+keeps the real SDK. Adopting UIScene (for example through SDL3) removes the
+need for it.
+
+## Using the app
+
+- **ROM.** On first launch the app offers "Choose ROM", which opens the
+  system document browser (`UIDocumentPickerViewController` created with
+  `initForOpeningContentTypes:asCopy:`, the iOS 14+ API; the older
+  document-types initializer is not used). The picked file is moved into the
+  app's Documents folder, so this happens once. A file that fails the
+  checksum shows the reason and the browser can be opened again. Copying the
+  `.sfc` into the app's folder with the Files app (On My iPhone > Banana
+  Slamma) also works: any file there that passes the checksum is used, and
+  its path is remembered.
+- **Storage.** Saves, settings (`linux.ini`) and the user's mods live in the
+  same Documents folder.
+- **Controls.** The touch pad shows from the start. A game controller hides
+  it (Auto), and the next touch brings it back.
+- **Background.** Sound stops when the app goes to the background. In-game
+  saves are written as the game makes them.
+
+## Previous UIKit frontend (no longer built)
+
+The sections below describe the earlier native UIKit frontend
+(`runner/ios/ios_main.m`, `ios_graphics.m`). `cmake/ios.cmake` no longer
+builds it. Its files stay in the repository for reference until they are
+removed.
+
+The UIKit frontend used the shared statically compiled game/runtime. It renders
 a native-pixel widescreen view with optional Metal upscaling, stereo
 audio, touch controls and two GameController inputs. It targets iOS 16 or later
 and uses the scene lifecycle required by iOS 27. No SDL or JIT is needed.

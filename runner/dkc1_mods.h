@@ -106,6 +106,16 @@ typedef struct Dkc1ModsConfig {
    * directly; DKC1_DK64_ROM=0 keeps the plain look. */
   const char *dk64_dirs[4];
   int dk64_dir_count;
+  /* AI players (dkc1_bots.h). The player's program: starts `count` of them
+   * on that port. An AI player: its number (0 in the player's program) and
+   * how its brain picks the next level. */
+  int (*bots)(int count, const char *where, int owner);
+  int bot_number;
+  int bot_owner; /* the player it follows, 1-16 */
+  void (*bot_enter)(int entrance, bool now);
+  void (*bot_play)(int entrance, const char *run, double speed, double slips);
+  void (*bot_go)(void);
+  const char *(*bot_status)(int *at, int *total);
 } Dkc1ModsConfig;
 
 #ifdef DKC1_HAVE_LUA
@@ -118,6 +128,12 @@ void Dkc1ModsAfterFrame(void);
 void Dkc1ModsDrawOverlay(void);
 /* Redraws the overlay over the last clean frame (menu open, game paused). */
 void Dkc1ModsRedrawOverlay(void);
+/* An AI player's frame, drawn only for the others' screens. */
+void Dkc1ModsSendScreen(void);
+/* Another start from the map: what follows is a new level session. */
+void Dkc1ModsNewSession(void);
+/* A frame in which an AI player's game stands still: online and HOOK_UPDATE. */
+void Dkc1ModsBotIdle(void);
 void Dkc1ModsOnStateLoaded(void);
 /* Quick-save sidecar for mod data: write after saving a state, read after
  * loading one (a missing file behaves like Dkc1ModsOnStateLoaded). */
@@ -139,6 +155,12 @@ int Dkc1ModsOverlaySprites(const Dkc1OverlaySprite **sprites);
  * pixels and their width. The host says whether it can show one. */
 int Dkc1ModsFooter(const uint32_t **pixels, int *width);
 void Dkc1ModsSetFooterSupported(bool supported);
+/* The strips a mod keeps left and right of the picture: their width (0:
+ * none), in units of which `height` make the window's height. serial changes
+ * with their pixels. */
+int Dkc1ModsSides(const uint32_t *pixels[2], int *height, uint32_t *color,
+                  uint32_t *serial);
+void Dkc1ModsSetSidesSupported(bool supported);
 /* Opens the overlay menu straight on the RetroAchievements page. */
 void Dkc1ModMenuOpenRetroAchievements(void);
 /* The start menu: the menu over a full-screen backdrop, shown before the
@@ -183,6 +205,9 @@ static inline void Dkc1ModsBeforeFrame(uint32_t *i) { (void)i; }
 static inline void Dkc1ModsAfterFrame(void) {}
 static inline void Dkc1ModsDrawOverlay(void) {}
 static inline void Dkc1ModsRedrawOverlay(void) {}
+static inline void Dkc1ModsSendScreen(void) {}
+static inline void Dkc1ModsNewSession(void) {}
+static inline void Dkc1ModsBotIdle(void) {}
 static inline void Dkc1ModsOnStateLoaded(void) {}
 static inline bool Dkc1ModsSaveState(const char *p) { (void)p; return false; }
 static inline void Dkc1ModsLoadState(const char *p) { (void)p; }
@@ -198,6 +223,11 @@ static inline int Dkc1ModsFooter(const uint32_t **p, int *w) {
   return 0;
 }
 static inline void Dkc1ModsSetFooterSupported(bool s) { (void)s; }
+static inline int Dkc1ModsSides(const uint32_t *p[2], int *h, uint32_t *c, uint32_t *s) {
+  p[0] = p[1] = 0; *h = 1; *c = *s = 0;
+  return 0;
+}
+static inline void Dkc1ModsSetSidesSupported(bool s) { (void)s; }
 static inline int Dkc1ModsOverlaySprites(const Dkc1OverlaySprite **s) {
   *s = NULL;
   return 0;

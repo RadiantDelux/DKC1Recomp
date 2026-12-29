@@ -1,6 +1,9 @@
 #include "dkc1_net.h"
 
+#include "dkc1_screens.h"
+
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -34,6 +37,7 @@ enum {
   kPacketChat,        /* anyone, relayed by the host: sequence, text */
   kPacketBye,         /* leaving */
   kPacketWorld,       /* shared mode: client -> host its world, host -> client the merged one */
+  kPacketScreen,      /* anyone, relayed by the host: dkc1_screens.c */
 };
 enum {
   kHeaderSize = 6,
@@ -133,6 +137,21 @@ static bool SocketInit(void) {
   return true;
 }
 
+static int s_host_port;
+/* Where another copy of the game on this computer joins this session. */
+bool Dkc1NetWhere(char *out, size_t size) {
+  if (s_session_net.mode == kDkc1NetHosting) {
+    snprintf(out, size, "127.0.0.1:%d", s_host_port);
+    return true;
+  }
+  if (s_session_net.mode != kDkc1NetConnected) return false;
+  const uint8_t *ip = (const uint8_t *)&s_session_net.host_addr.sin_addr.s_addr;
+  snprintf(out, size, "%d.%d.%d.%d:%d", ip[0], ip[1], ip[2], ip[3], ntohs(s_session_net.host_addr.sin_port));
+  return true;
+}
+
+int Dkc1NetPort(void) { return s_session_net.mode == kDkc1NetHosting ? s_host_port : 0; }
+
 static bool OpenSocket(int port, char *error, size_t error_size) {
   if (!SocketInit()) { SetError(error, error_size, "network unavailable"); return false; }
   NetSocket s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -157,8 +176,23 @@ static bool OpenSocket(int port, char *error, size_t error_size) {
   return true;
 }
 
+/* DKC1_NET_STATS=1 prints the traffic every ten seconds, IP and UDP headers
+ * included. */
+enum { kUdpOverhead = 28 };
+static size_t s_sent_bytes, s_sent_screen_bytes, s_got_bytes;
+static void NetStats(void) {
+  static int on = -1;
+  if (on < 0) { const char *e = getenv("DKC1_NET_STATS"); on = e && *e == '1'; }
+  if (!on || s_session_net.frames % 600) return;
+  fprintf(stderr, "[net-stats] out %zu bytes/s (screens %zu), in %zu bytes/s\n",
+          s_sent_bytes / 10, s_sent_screen_bytes / 10, s_got_bytes / 10);
+  s_sent_bytes = s_sent_screen_bytes = s_got_bytes = 0;
+}
+
 static void SendTo(const struct sockaddr_in *to, const uint8_t *data, size_t len) {
   if (s_session_net.sock == kNoSocket) return;
+  s_sent_bytes += len + kUdpOverhead;
+  if (data[4] == kPacketScreen) s_sent_screen_bytes += len + kUdpOverhead;
   sendto(s_session_net.sock, (const char *)data, (int)len, 0, (const struct sockaddr *)to,
          sizeof *to);
 }
@@ -177,11 +211,21 @@ static bool SameAddr(const struct sockaddr_in *a, const struct sockaddr_in *b) {
   return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
 }
 
+/* AI players do not look at each other: they get the places and screens of
+ * people only (whose screens also say that somebody is watching). */
+static bool IsAi(int id) {
+  return id >= 0 && id < kDkc1NetMaxPlayers && !strncmp(s_session_net.slots[id].peer.name, "AI ", 3);
+}
+static bool OfNoUse(const uint8_t *data, size_t len, int to) {
+  return len > 5 && (data[4] == kPacketScreen || data[4] == kPacketState) && IsAi(data[5]) && IsAi(to);
+}
+
 /* Host: to every client but one (-1 for all). Client: to the host. */
 static void Broadcast(const uint8_t *data, size_t len, int except) {
   if (s_session_net.mode == kDkc1NetHosting) {
     for (int i = 0; i < kDkc1NetMaxPlayers; i++)
-      if (i != s_session_net.local_id && i != except && s_session_net.slots[i].peer.present)
+      if (i != s_session_net.local_id && i != except && s_session_net.slots[i].peer.present &&
+          !OfNoUse(data, len, i))
         SendTo(&s_session_net.slots[i].addr, data, len);
   } else if (s_session_net.mode != kDkc1NetOff) {
     SendTo(&s_session_net.host_addr, data, len);
@@ -231,6 +275,7 @@ bool Dkc1NetHost(int port, const char *name, char *error, size_t error_size) {
   if (port <= 0 || port > 65535) { SetError(error, error_size, "port must be 1-65535"); return false; }
   if (!OpenSocket(port, error, error_size)) return false;
   s_session_net.mode = kDkc1NetHosting;
+  s_host_port = port;
   s_session_net.local_id = 0;
   s_session_net.shared = s_session_net.shared_pref;
   CleanName(s_session_net.name, name);
@@ -553,6 +598,12 @@ static void HostReceive(const struct sockaddr_in *from, const uint8_t *p, size_t
     memcpy(out, p, len);
     out[5] = (uint8_t)id; /* trust the address, not the sender field */
     Broadcast(out, len, id);
+  } else if (type == kPacketScreen) {
+    uint8_t out[kMaxPacket];
+    memcpy(out, p, len);
+    out[5] = (uint8_t)id;
+    Broadcast(out, len, id);
+    Dkc1ScreensReceive(id, p + kHeaderSize, len - kHeaderSize);
   } else if (type == kPacketChat) {
     uint8_t out[kMaxPacket];
     memcpy(out, p, len);
@@ -606,6 +657,10 @@ static void ClientReceive(const struct sockaddr_in *from, const uint8_t *p, size
       s_session_net.shared = body[kDkc1NetMaxPlayers * (1 + kDkc1NetNameMax)] != 0;
   } else if (type == kPacketState) {
     HandleState(sender, body, body_len);
+  } else if (type == kPacketScreen) {
+    if (sender < kDkc1NetMaxPlayers && sender != s_session_net.local_id &&
+        s_session_net.slots[sender].peer.present)
+      Dkc1ScreensReceive(sender, body, body_len);
   } else if (type == kPacketChat) {
     HandleChat(sender, body, body_len, p, len);
   } else if (type == kPacketWorld) {
@@ -627,6 +682,7 @@ static void Receive(void) {
     const int n = (int)recvfrom(s_session_net.sock, (char *)p, sizeof p, 0,
                                 (struct sockaddr *)&from, &from_len);
     if (n <= 0) break;
+    s_got_bytes += (size_t)n + kUdpOverhead;
     if (n < kHeaderSize || memcmp(p, "DKN", 3) != 0 || p[3] != kProtocol) continue;
     if (s_session_net.mode == kDkc1NetHosting) HostReceive(&from, p, (size_t)n);
     else ClientReceive(&from, p, (size_t)n);
@@ -636,6 +692,7 @@ static void Receive(void) {
 void Dkc1NetTick(const Dkc1NetPlayerState *local) {
   if (s_session_net.mode == kDkc1NetOff) return;
   s_session_net.frames++;
+  NetStats();
   Receive();
   if (s_session_net.mode == kDkc1NetOff) return;
   uint8_t p[kMaxPacket];
@@ -687,4 +744,12 @@ bool Dkc1NetSay(const char *text) {
   memcpy(p + n, text, len);
   for (int r = 0; r < kRepeat; r++) Broadcast(p, n + len, -1);
   return true;
+}
+
+void Dkc1NetSendScreen(const uint8_t *data, size_t len) {
+  uint8_t p[kMaxPacket];
+  if (s_session_net.local_id < 0 || len > sizeof p - kHeaderSize) return;
+  const size_t n = Header(p, kPacketScreen, s_session_net.local_id);
+  memcpy(p + n, data, len);
+  Broadcast(p, n + len, -1);
 }

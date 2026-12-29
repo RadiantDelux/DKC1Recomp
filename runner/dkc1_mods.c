@@ -11,6 +11,7 @@
 #include "dkc1_mod_font.h"
 #include "dkc1_ghost.h"
 #include "dkc1_net.h"
+#include "dkc1_screens.h"
 #include "dkc1_coop_world.h"
 #include "dkc1_spawn.h"
 #include "dkc1_video.h"
@@ -29,6 +30,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 
 /* Directory listing and mkdir for POSIX and Windows (MSVC has no dirent). */
@@ -282,6 +284,17 @@ enum { kFooterMax = 48 };
 static uint32_t s_footer_px[kMaxFrameWidth * kFooterMax];
 static int s_footer_h, s_footer_w;
 static bool s_footer_ok;
+/* Strips left and right of the picture (hud.sides), kSideHeight rows for the
+ * whole window height whatever its size. They keep what was drawn until a mod
+ * asks for them cleared. */
+enum { kSideHeight = 1080, kSideMax = 480 };
+static uint32_t s_side_px[2][kSideMax * kSideHeight];
+static int s_side_w;          /* this frame; 0: none */
+static int s_side_drawn_w;    /* the width s_side_px is laid out for */
+static uint32_t s_side_color, s_side_serial;
+static bool s_side_ok;
+static int s_target;          /* where hud.* draws: 0 picture, 1 left, 2 right */
+static const Mod *s_screens_owner;
 static uint8_t s_clean[kMaxFrameWidth * kFrameHeight * 4];
 static int s_clean_w, s_clean_h;
 static bool s_clean_valid;
@@ -772,12 +785,18 @@ static void ScanDir(const char *root) {
 
 static void FireSimple(Hook hook);
 
+/* Mods that are on until the player first changes something in the Mods menu
+ * (which writes mods_enabled.txt): comma-separated ids, none by default. */
+static const char kDefaultMods[] = "";
+
 static void LoadAll(void) {
   char *saved = NULL;
+  const char *enabled = "";
   if (!s_has_override && s_user_dir[0]) {
     char path[1100];
     snprintf(path, sizeof path, "%s/mods_enabled.txt", s_user_dir);
     saved = ReadWholeFile(path, NULL);
+    enabled = saved ? saved : kDefaultMods;
   }
   s_mod_count = 0;
   for (int i = 0; i < s_config.mod_dir_count; i++) ScanDir(s_dirs[i]);
@@ -798,7 +817,7 @@ static void LoadAll(void) {
     Mod *m = &s_mods[i];
     m->enabled = s_has_override ? IdInList(s_override, m->id)
                : m->builtin ? !strcmp(SavedGameMode(), m->id)
-                            : (saved && IdInList(saved, m->id));
+                            : IdInList(enabled, m->id);
     char other[96];
     if (m->enabled && IncompatibleWithEnabled(m, other, sizeof other)) {
       m->enabled = false;
@@ -1346,11 +1365,12 @@ void Dkc1ModsOnStateLoaded(void) { Dkc1ModsLoadState(NULL); }
 
 /* Colours: 0xRRGGBB is opaque; hud.rgba() stores (255 - alpha) in the top
  * byte so plain hex literals never come out invisible. */
+static int FooterRows(void) { return s_target ? 0 : s_footer_h; }
 /* Columns menu text may use while it slides (DrawMarquee); open otherwise. */
 static int s_clip_x0 = 0, s_clip_x1 = 1 << 30;
 
 static void BlendPixel(int x, int y, uint32_t color) {
-  if (x < 0 || y < 0 || x >= s_canvas.w || y >= s_canvas.h + s_footer_h) return;
+  if (x < 0 || y < 0 || x >= s_canvas.w || y >= s_canvas.h + FooterRows()) return;
   if (x < s_clip_x0 || x >= s_clip_x1) return;
   const uint32_t alpha = 255u - (color >> 24);
   if (!alpha) return;
@@ -1371,7 +1391,7 @@ static void BlendPixel(int x, int y, uint32_t color) {
 static void FillRect(int x, int y, int w, int h, uint32_t color) {
   int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
   int x1 = x + w > s_canvas.w ? s_canvas.w : x + w;
-  const int bottom = s_canvas.h + s_footer_h;
+  const int bottom = s_canvas.h + FooterRows();
   int y1 = y + h > bottom ? bottom : y + h;
   for (int yy = y0; yy < y1; yy++)
     for (int xx = x0; xx < x1; xx++) BlendPixel(xx, yy, color);
@@ -2304,6 +2324,10 @@ static struct {
 } s_skin[2]; /* Donkey, Diddy */
 
 static void SkinRelease(const Mod *m) {
+  if (s_screens_owner == m) {
+    s_screens_owner = NULL;
+    Dkc1ScreensSetViewing(false);
+  }
   for (int k = 0; k < 2; k++)
     if (s_skin[k].owner == m) memset(&s_skin[k], 0, sizeof s_skin[k]);
 }
@@ -2403,6 +2427,7 @@ static void UseGameMode(Mod *want) {
 /* A mode line from the host: use that mode, or say we do not have it. */
 static void NetReceiveMode(const char *id) {
   char note[200];
+  if (s_config.bot_number) return; /* an AI player only plays its own mod */
   CopyString(s_net_game_mode, sizeof s_net_game_mode, id);
   Mod *m = id[0] ? FindMod(id) : NULL;
   if (!id[0] || !m || !m->game_mode) {
@@ -2478,6 +2503,9 @@ static void SharedWorldService(void) {
   static uint32_t frames;
   static bool was_shared;
   const Dkc1NetMode mode = Dkc1NetGetMode();
+  /* AI players stay out of it: what they defeat, collect and finish must not
+   * end up in the player's game. */
+  if (s_config.bot_number) return;
   const bool shared = Dkc1NetShared() &&
                       (mode == kDkc1NetHosting || mode == kDkc1NetConnected);
   if (shared != was_shared) {
@@ -2501,6 +2529,8 @@ static void NetService(bool fresh) {
   Dkc1NetTick(&s_net_local);
   if (fresh) SharedWorldService();
   NetEvents();
+  if (s_config.bots && Dkc1NetGetMode() == kDkc1NetOff && s_config.bots(-1, NULL, 0) > 0)
+    s_config.bots(0, NULL, 0); /* we left: they must not stay on a server without us */
 }
 
 static bool GhostScreen(const Dkc1NetPlayerState *st, int *sx, int *sy) {
@@ -2597,6 +2627,87 @@ static void NetStartFromEnvironment(void) {
 }
 
 /* net.host([port]) / net.join(address) -> true | nil, reason */
+/* net.bots([count]) -> how many AI players run now | nil, reason. They join
+ * the session we are in, ours or somebody else's; offline, it hosts first.
+ * At most as many as there are free places. */
+static int L_NetBots(lua_State *L) {
+  static time_t s_had_some; /* the places of ours that stopped are free only a while later */
+  if (lua_isnoneornil(L, 1)) {
+    const int now = s_config.bots ? s_config.bots(-1, NULL, 0) : 0;
+    if (now) s_had_some = time(NULL);
+    lua_pushinteger(L, now);
+    return 1;
+  }
+  lua_Integer count = luaL_checkinteger(L, 1);
+  luaL_argcheck(L, count >= 0 && count < kDkc1NetMaxPlayers, 1, "0..15");
+  char error[96] = "this build cannot start AI players";
+  bool ok = s_config.bots != NULL && !s_config.bot_number;
+  if (ok && count > 0)
+    for (int i = 0; i < s_mod_count; i++)
+      if (s_mods[i].game_mode && s_mods[i].enabled) {
+        ok = false;
+        snprintf(error, sizeof error, "a game mode is on");
+      }
+  if (ok && count > 0 && Dkc1NetGetMode() == kDkc1NetOff)
+    ok = Dkc1NetHost(kDkc1NetDefaultPort, s_net_name, error, sizeof error);
+  char where[64] = "";
+  if (ok && count > 0 && !Dkc1NetWhere(where, sizeof where)) {
+    ok = false;
+    snprintf(error, sizeof error, "not connected yet");
+  }
+  if (ok && count > 0) { /* only into free places; ours that already play keep theirs */
+    int people = 0, ai = 0;
+    for (int i = 0; i < kDkc1NetMaxPlayers; i++) {
+      const Dkc1NetPeer *p = Dkc1NetGetPeer(i);
+      if (!p) continue;
+      if (strncmp(p->name, "AI ", 3)) people++;
+      else ai++;
+    }
+    if (ai && !s_config.bots(-1, NULL, 0) && time(NULL) - s_had_some > 15) {
+      ok = false;
+      snprintf(error, sizeof error, "somebody else added AI players here");
+    } else if (count > kDkc1NetMaxPlayers - people) {
+      count = kDkc1NetMaxPlayers - people;
+    }
+  }
+  if (!ok) {
+    lua_pushnil(L);
+    lua_pushstring(L, error);
+    return 2;
+  }
+  lua_pushinteger(L, s_config.bots((int)count, count ? where : NULL, Dkc1NetLocalId() + 1));
+  return 1;
+}
+
+/* In an AI player only. bot.enter(entrance [, now]): the level played after
+ * this one, or right away. */
+static int L_BotEnter(lua_State *L) {
+  const lua_Integer id = luaL_checkinteger(L, 1);
+  const EntranceInfo *e = id >= 0 && id <= 0xffff ? FindEntrance((unsigned)id) : NULL;
+  luaL_argcheck(L, e && (!strcmp(e->kind, "main") || !strcmp(e->kind, "checkpoint")), 1,
+                "not the main or checkpoint entrance of a level");
+  s_config.bot_enter((int)id, lua_toboolean(L, 2));
+  return 0;
+}
+
+/* bot.play(entrance, run, speed, slips): enter the level and wait there; then
+ * play the run (dkc1_bots.c). bot.go(): now. bot.status() -> phase, at, total */
+static int L_BotPlay(lua_State *L) {
+  const lua_Integer id = luaL_checkinteger(L, 1);
+  const EntranceInfo *e = id >= 0 && id <= 0xffff ? FindEntrance((unsigned)id) : NULL;
+  luaL_argcheck(L, e && !strcmp(e->kind, "main"), 1, "not the main entrance of a level");
+  s_config.bot_play((int)id, luaL_checkstring(L, 2), luaL_optnumber(L, 3, 1), luaL_optnumber(L, 4, 0));
+  return 0;
+}
+static int L_BotGo(lua_State *L) { (void)L; s_config.bot_go(); return 0; }
+static int L_BotStatus(lua_State *L) {
+  int at, total;
+  lua_pushstring(L, s_config.bot_status(&at, &total));
+  lua_pushinteger(L, at);
+  lua_pushinteger(L, total);
+  return 3;
+}
+
 static int L_NetHost(lua_State *L) {
   const lua_Integer port = luaL_optinteger(L, 1, kDkc1NetDefaultPort);
   char error[96];
@@ -2683,6 +2794,76 @@ static int L_NetSkin(lua_State *L) {
   }
   return 0;
 }
+/* net.screens(on): show the other players' screens (and send ours). */
+static int L_NetScreens(lua_State *L) {
+  const Mod *m = ModOf(L);
+  const bool on = lua_toboolean(L, 1);
+  if (on) s_screens_owner = m;
+  else if (s_screens_owner == m) s_screens_owner = NULL;
+  Dkc1ScreensSetViewing(s_screens_owner != NULL);
+  return 0;
+}
+static int CheckPlayerId(lua_State *L) {
+  const lua_Integer id = luaL_checkinteger(L, 1);
+  luaL_argcheck(L, id >= 1 && id <= kDkc1NetMaxPlayers, 1, "player 1..16");
+  return (int)id - 1;
+}
+/* net.screen(id) -> {age, lives, in_level} or nil */
+static int L_NetScreen(lua_State *L) {
+  Dkc1ScreenInfo info;
+  if (!Dkc1ScreensInfo(CheckPlayerId(L), &info)) { lua_pushnil(L); return 1; }
+  lua_newtable(L);
+  lua_pushinteger(L, info.age); lua_setfield(L, -2, "age");
+  lua_pushinteger(L, info.lives); lua_setfield(L, -2, "lives");
+  lua_pushboolean(L, info.in_level); lua_setfield(L, -2, "in_level");
+  return 1;
+}
+/* hud.player_screen(id, x, y, w, h [, light]): that player's screen, scaled
+ * to w x h; light 0-255 dims it. False when there is none yet. */
+static int L_PlayerScreen(lua_State *L) {
+  RequireCanvas(L);
+  const int id = CheckPlayerId(L);
+  const int x = (int)luaL_checkinteger(L, 2), y = (int)luaL_checkinteger(L, 3);
+  const int w = (int)luaL_checkinteger(L, 4), h = (int)luaL_checkinteger(L, 5);
+  lua_Integer light = luaL_optinteger(L, 6, 255);
+  if (light < 0) light = 0;
+  if (light > 255) light = 255;
+  luaL_argcheck(L, w >= 1 && w <= 1024 && h >= 1 && h <= 1024, 4, "size 1..1024");
+  const Dkc1NetPeer *peer = Dkc1NetGetPeer(id);
+  const bool me = Dkc1NetGetMode() == kDkc1NetOff || id == Dkc1NetLocalId();
+  const uint32_t *px = Dkc1ScreensPicture(id, me ? &s_net_local
+      : peer && peer->has_state ? &peer->state : NULL);
+  lua_pushboolean(L, px != NULL);
+  if (!px) return 1;
+  /* Bilinear, in 1/256 texels. */
+  for (int j = 0; j < h; j++) {
+    const int py = y + j;
+    if (py < 0 || py >= s_canvas.h) continue;
+    int v = (int)(((int64_t)(2 * j + 1) * kDkc1ScreenHeight * 128) / h) - 128;
+    if (v < 0) v = 0;
+    const int v0 = v >> 8, v1 = v0 + 1 < kDkc1ScreenHeight ? v0 + 1 : v0, fv = v & 255;
+    uint32_t *row = (uint32_t *)(s_canvas.px + (size_t)py * s_canvas.pitch);
+    for (int i = 0; i < w; i++) {
+      const int at = x + i;
+      if (at < 0 || at >= s_canvas.w) continue;
+      int u = (int)(((int64_t)(2 * i + 1) * kDkc1ScreenWidth * 128) / w) - 128;
+      if (u < 0) u = 0;
+      const int u0 = u >> 8, u1 = u0 + 1 < kDkc1ScreenWidth ? u0 + 1 : u0, fu = u & 255;
+      const uint32_t a = px[v0 * kDkc1ScreenWidth + u0], b = px[v0 * kDkc1ScreenWidth + u1];
+      const uint32_t c = px[v1 * kDkc1ScreenWidth + u0], d = px[v1 * kDkc1ScreenWidth + u1];
+      uint32_t out = 0xff000000u;
+      for (int sh = 0; sh <= 16; sh += 8) {
+        const int top = (int)((a >> sh) & 255) * (256 - fu) + (int)((b >> sh) & 255) * fu;
+        const int low = (int)((c >> sh) & 255) * (256 - fu) + (int)((d >> sh) & 255) * fu;
+        const int mix = (top * (256 - fv) + low * fv) >> 16;
+        out |= (uint32_t)(mix * (int)light / 255) << sh;
+      }
+      row[at] = out;
+    }
+  }
+  return 1;
+}
+
 /* net.mode(): the id of this session's game mode mod, nil in free play or
  * offline. */
 static int L_NetMode(lua_State *L) {
@@ -2810,9 +2991,21 @@ static void RegisterApi(lua_State *L) {
     {"host", L_NetHost},     {"join", L_NetJoin},       {"leave", L_NetLeave},
     {"say", L_NetSay},       {"status", L_NetStatus},   {"id", L_NetId},
     {"name", L_NetName},     {"set_name", L_NetSetName}, {"players", L_NetPlayers},
-    {"skin", L_NetSkin},     {"mode", L_NetMode},
+    {"skin", L_NetSkin},     {"screens", L_NetScreens},  {"screen", L_NetScreen},
+    {"bots", L_NetBots},     {"mode", L_NetMode},
     {NULL, NULL}};
   SetFuncs(L, "net", kNet);
+  if (s_config.bot_number) {
+    static const luaL_Reg kBot[] = {
+        {"enter", L_BotEnter}, {"play", L_BotPlay}, {"go", L_BotGo}, {"status", L_BotStatus}, {NULL, NULL}};
+    SetFuncs(L, "bot", kBot);
+    lua_getglobal(L, "bot");
+    lua_pushinteger(L, s_config.bot_number);
+    lua_setfield(L, -2, "number");
+    lua_pushinteger(L, s_config.bot_owner);
+    lua_setfield(L, -2, "owner");
+    lua_pop(L, 1);
+  }
 
   lua_getglobal(L, "dkc");
   lua_newtable(L);
@@ -4534,6 +4727,7 @@ static void DrawConsole(void);
 
 static bool GhostsVisible(void);
 static void DrawGhosts(void);
+static bool BindCanvas(void);
 
 static bool OverlayNeeded(void) {
   if (s_menu.open || ConsoleVisible() || GhostsVisible()) return true;
@@ -4737,15 +4931,78 @@ int Dkc1ModsFooter(const uint32_t **pixels, int *width) {
 
 void Dkc1ModsSetFooterSupported(bool supported) { s_footer_ok = supported; }
 
+/* hud.sides(width [, color [, redraw]]): keep strips left and right of the
+ * picture for this frame, `width` of 1080ths of the window height wide. With
+ * redraw (the default) they start out filled with color; without it they
+ * still show what was drawn last. Returns whether this display can show them
+ * and whether they have to be drawn now. */
+static int L_Sides(lua_State *L) {
+  lua_Integer w = luaL_checkinteger(L, 1);
+  const uint32_t color = CheckColor(L, 2, 0x000000) & 0xffffffu;
+  bool redraw = lua_isnoneornil(L, 3) || lua_toboolean(L, 3);
+  if (w < 0) w = 0;
+  if (w > kSideMax) w = kSideMax;
+  const bool ok = s_canvas.active && s_side_ok && !Dkc1ModMenuIsLauncher();
+  if (ok && w > 0) {
+    if (s_side_drawn_w != (int)w) redraw = true;
+    s_side_w = s_side_drawn_w = (int)w;
+    if (redraw) {
+      s_side_color = color;
+      s_side_serial++;
+      for (int s = 0; s < 2; s++)
+        for (size_t i = 0; i < (size_t)w * kSideHeight; i++) s_side_px[s][i] = 0xff000000u | color;
+    }
+  }
+  lua_pushboolean(L, ok);
+  lua_pushboolean(L, ok && w > 0 && redraw);
+  return 2;
+}
+
+/* hud.target("left" | "right" | nil): hud.* draws on that strip, with x and y
+ * from its corner, until it is called again or the hook ends. */
+static void SetTarget(int target) {
+  if (target) {
+    s_canvas.px = (uint8_t *)s_side_px[target - 1];
+    s_canvas.pitch = (size_t)s_side_w * 4;
+    s_canvas.w = s_side_w;
+    s_canvas.h = kSideHeight;
+  } else if (s_target) {
+    BindCanvas();
+  }
+  s_target = target;
+}
+static int L_Target(lua_State *L) {
+  RequireCanvas(L);
+  const char *name = luaL_optstring(L, 1, "");
+  const int target = !strcmp(name, "left") ? 1 : !strcmp(name, "right") ? 2 : 0;
+  if (target && !s_side_w) { lua_pushboolean(L, 0); return 1; }
+  SetTarget(target);
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+int Dkc1ModsSides(const uint32_t *pixels[2], int *height, uint32_t *color, uint32_t *serial) {
+  pixels[0] = s_side_px[0];
+  pixels[1] = s_side_px[1];
+  *height = kSideHeight;
+  *color = s_side_color;
+  *serial = s_side_serial;
+  return s_side_w;
+}
+void Dkc1ModsSetSidesSupported(bool supported) { s_side_ok = supported; }
+
 static void DrawEverything(bool advance_notes) {
   s_canvas.active = true;
   s_footer_h = 0;
+  s_side_w = 0;
   DrawGhosts();
   for (int i = 0; i < s_mod_count; i++) {
     Mod *m = &s_mods[i];
     for (int h = 0; m->L && h < m->hook_count[kHookHudRender]; h++) {
       lua_rawgeti(m->L, LUA_REGISTRYINDEX, m->hooks[kHookHudRender][h]);
-      if (!CallMod(m, 0, 0, kCallBudget)) break;
+      const bool ran = CallMod(m, 0, 0, kCallBudget);
+      SetTarget(0);
+      if (!ran) break;
     }
   }
   if (!s_menu.open) DrawNotes(); /* they show through the menu panel */
@@ -4771,10 +5028,28 @@ static bool BindCanvas(void) {
   return s_canvas.w > 0;
 }
 
+void Dkc1ModsBotIdle(void) {
+  if (!s_initialized) return;
+  NetService(true);
+  Fire(kHookUpdate, NULL, NULL);
+}
+
+void Dkc1ModsNewSession(void) {
+  s_prev.valid = false;
+  s_session.active = false;
+}
+
+void Dkc1ModsSendScreen(void) {
+  if (s_initialized && BindCanvas())
+    Dkc1ScreensFrame((const uint32_t *)s_canvas.px, s_canvas.pitch, s_canvas.w, &s_net_local,
+                     Read16(0x088b), (uint16_t)(Read16(0x004a) - 2 - Read16(0x0895)));
+}
+
 void Dkc1ModsDrawOverlay(void) {
   s_clean_valid = false;
   s_sprite_count = 0;
-  if (!s_initialized || !OverlayNeeded() || !BindCanvas()) { s_footer_h = 0; return; }
+  Dkc1ModsSendScreen();
+  if (!s_initialized || !OverlayNeeded() || !BindCanvas()) { s_footer_h = s_side_w = 0; return; }
   for (int y = 0; y < s_canvas.h; y++)
     memcpy(s_clean + (size_t)y * s_canvas.w * 4,
            s_canvas.px + (size_t)y * s_canvas.pitch, (size_t)s_canvas.w * 4);
@@ -5753,7 +6028,8 @@ static void RegisterExtraApi(lua_State *L) {
   lua_pop(L, 1);
   lua_getglobal(L, "hud");
   static const luaL_Reg kHudExtra[] = {
-      {"footer", L_Footer},
+      {"footer", L_Footer},      {"sides", L_Sides}, {"target", L_Target},
+      {"player_screen", L_PlayerScreen},
     {"line", L_Line}, {"circle", L_Circle}, {"image_part", L_ImagePart},
     {NULL, NULL}};
   luaL_setfuncs(L, kHudExtra, 0);

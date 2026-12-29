@@ -92,6 +92,9 @@ bool Dkc1NetHost(int port, const char *name, char *error, size_t error_size);
 bool Dkc1NetJoin(const char *address, const char *name, char *error,
                  size_t error_size);
 void Dkc1NetLeave(void);
+/* "address:port" for a copy of the game on this computer; false when offline. */
+bool Dkc1NetWhere(char *out, size_t size);
+int Dkc1NetPort(void); /* the port we host on, 0 when we do not */
 
 Dkc1NetMode Dkc1NetGetMode(void);
 int Dkc1NetLocalId(void); /* -1 until the host has accepted us */
@@ -112,3 +115,7 @@ bool Dkc1NetShared(void);
  * local player's room once something new arrived (false otherwise). */
 void Dkc1NetSendWorld(const Dkc1NetWorld *local);
 bool Dkc1NetTakeWorld(Dkc1NetWorld *merged);
+
+/* The player screens (dkc1_screens.h): a payload of up to 500 bytes, handed
+ * to everyone in the session as it is. Hosts without them drop it. */
+void Dkc1NetSendScreen(const uint8_t *data, size_t len);
