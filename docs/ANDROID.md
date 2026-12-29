@@ -11,8 +11,9 @@ menu, Options, Lua mods, game modes, online play and the SNES touch pad
   work. On a device without ES 3.0, SDL's OpenGL ES 2 renderer presents
   without them.
 - **Screen.** Always full screen and landscape (`sensorLandscape`). The
-  picture fills the height with the automatic width, and the Graphics options
-  have no window scale or full screen rows.
+  Graphics options have no window scale, full screen or graphics API rows.
+  "Aspect ratio" offers 4:3, 16:9 (398x224) and 19.5:9 (424x224, the
+  default); 20:9 phones show thin bars at the sides of 19.5:9.
 - **Requirements.** Android 7.0 (API 24) or later; arm64-v8a phones and
   x86_64 (emulators, Waydroid, Chromebooks). The libraries are aligned for
   16 KB pages.

@@ -60,6 +60,12 @@ class TouchControlsTests(unittest.TestCase):
         self.assertIn("#if defined(_WIN32) || defined(__linux__) || defined(DKC1_IOS)\n"
                       "#define DKC1_GL_PRESENTER 1", host)
         self.assertIn("SDL_GL_CONTEXT_PROFILE_ES", host)
+        # Applying Options keeps a phone's automatic width (it was clamped to 16:9).
+        # Phones offer 4:3, 16:9 and a fixed 19.5:9 (424 columns).
+        self.assertIn('"Aspect ratio", "4:3|16:9|19.5:9"', host)
+        self.assertIn("enum { kDkc1Mobile195x9Width = 424 };", host)
+        self.assertIn("s->aspect = 3; /* phones start at 19.5:9", (ROOT / "runner/desktop_graphics.c").read_text())
+        self.assertIn("s->aspect=Clamp(s->aspect,0,3);", (ROOT / "runner/desktop_graphics.c").read_text())
         # No graphics API row on a phone, and an old saved choice is ignored.
         self.assertIn("s_setting_items[kSetApi].category = kDkc1SettingCategoryCount;", host)
         self.assertIn("return kDkc1ApiAuto; /* an older saved choice must not stick on a phone */", host)

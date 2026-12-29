@@ -959,7 +959,11 @@ static const char *LayerName(uint8_t mask) {
 
 static const char *AspectName(Dkc1VideoAspect aspect) {
   if (s_aspect_auto || aspect == kDkc1VideoAspectCustom)
+#ifdef DKC1_MOBILE
+    return "19.5:9";
+#else
     return "auto";
+#endif
   switch (aspect) {
     case kDkc1VideoAspect16x10: return "16:10";
     case kDkc1VideoAspect16x9: return "16:9";
@@ -1425,8 +1429,18 @@ static double AutoNeededWidth(int w, int h) {
 
 static int s_sides_width; /* the source width to go back to; 0: no strips */
 
+#ifdef DKC1_MOBILE
+/* Phones use a fixed modern-phone shape instead of following the screen:
+ * 19.5:9 (iPhone X and later) with SNES 8:7 pixels is 224 * 19.5/9 * 7/8 =
+ * 424.7, rounded down to an even 424 columns. Other screens get thin bars. */
+enum { kDkc1Mobile195x9Width = 424 };
+#endif
+
 static int AutoRenderWidth(void) {
   if (s_sides_width) return kDkc1VideoNativeWidth;
+#ifdef DKC1_MOBILE
+  return kDkc1Mobile195x9Width;
+#endif
   int w = 0, h = 0;
   if (s_gl_presenter)
     SDL_GL_GetDrawableSize(s_window, &w, &h);
@@ -1740,6 +1754,9 @@ static void PreparePresentation(void) {
       /* Auto width already matches the output: fill its height and let the
        * at-most-one-column rounding overflow be cropped at the sides. */
       const bool fill_height =
+#ifdef DKC1_MOBILE
+          false && /* a fixed 19.5:9 width is fitted, never cropped */
+#endif
           s_aspect_auto &&
           AutoNeededWidth(output_width, output_height) >=
               kDkc1VideoNativeWidth;
@@ -2846,7 +2863,11 @@ static void BuildSettingItems(void) {
                         "Nearest|Bilinear|Reconstruct|Sharp bilinear"},
       [kSetScreen] = {kDkc1SettingGraphics, kDkc1SettingChoice, "Colors",
                       "Raw|CRT|Composite|Trinitron"},
+#ifdef DKC1_MOBILE
+      [kSetAspect] = {kDkc1SettingGraphics, kDkc1SettingChoice, "Aspect ratio", "4:3|16:9|19.5:9"},
+#else
       [kSetAspect] = {kDkc1SettingGraphics, kDkc1SettingChoice, "Aspect ratio", "4:3|16:9"},
+#endif
       [kSetScale] = {kDkc1SettingGraphics, kDkc1SettingRange, "Window scale", NULL, 1, 4, 1},
       [kSetFullscreen] = {kDkc1SettingGraphics, kDkc1SettingChoice, "Full screen", "Off|On"},
       [kSetAudio] = {kDkc1SettingAudio, kDkc1SettingChoice, "Sound", "Muted|On"},
@@ -2906,7 +2927,12 @@ static int SettingGet(int i) {
     case kSetDisplay: return g->display;
     case kSetUpscaler: return g->upscaler;
     case kSetScreen: return g->screen;
-    case kSetAspect: return g->aspect == 2;
+#ifdef DKC1_MOBILE
+    case kSetAspect: return g->aspect == kDkc1VideoAspectCustom ? 2
+                            : g->aspect != kDkc1VideoAspectNative;
+#else
+    case kSetAspect: return g->aspect != kDkc1VideoAspectNative; /* 16:9 or automatic */
+#endif
     case kSetScale: return g->window_scale;
     case kSetFullscreen: return g->fullscreen;
     case kSetApi:
@@ -2955,7 +2981,13 @@ static void SettingSet(int i, int v) {
     case kSetDisplay: g.display = v; break;
     case kSetUpscaler: g.upscaler = v; break;
     case kSetScreen: g.screen = v; break;
-    case kSetAspect: g.aspect = v ? 2 : 0; break;
+#ifdef DKC1_MOBILE
+    /* 19.5:9 is the host's custom width (kDkc1Mobile195x9Width). */
+    case kSetAspect: g.aspect = v == 2 ? kDkc1VideoAspectCustom
+                              : v ? kDkc1VideoAspect16x9 : kDkc1VideoAspectNative; break;
+#else
+    case kSetAspect: g.aspect = v ? kDkc1VideoAspect16x9 : kDkc1VideoAspectNative; break;
+#endif
     case kSetScale: g.window_scale = v; break;
     case kSetFullscreen: g.fullscreen = v; break;
     case kSetApi:
@@ -3809,11 +3841,11 @@ int main(int argc, char **argv) {
                            ? kDkc1VideoAspectNative
                            : kDkc1VideoAspect16x9);
 #ifdef DKC1_MOBILE
-  /* A phone has no windowed mode: the picture always fits the screen, and
-   * fills its height with the automatic width unless 4:3 was chosen. */
+  /* A phone has no windowed mode: the picture always fits the screen, at
+   * 4:3, 16:9 or the fixed 19.5:9 width (saved as the custom aspect). */
   s_fullscreen = 1;
   s_graphics.fullscreen = 1;
-  if (!aspect && !widescreen && s_graphics.aspect != kDkc1VideoAspectNative)
+  if (!aspect && !widescreen && s_graphics.aspect == kDkc1VideoAspectCustom)
     s_aspect_auto = 1;
 #endif
   /* Auto starts at the 16:9 preset; the first window size settles it. */

@@ -6,6 +6,9 @@ void Dkc1GraphicsDefault(Dkc1GraphicsSettings *s) {
       .audio_enabled=1, .volume=100, .launcher=1,
       .partner_celebration_optin=0, .music_volume=100, .sfx_volume=100,
       .touch_opacity=80};
+#if defined(DKC1_IOS) || defined(__ANDROID__)
+  s->aspect = 3; /* phones start at 19.5:9 (the host's custom width) */
+#endif
   Dkc1CrtSettingsDefault(&s->crt);
 }
 void Dkc1GraphicsClamp(Dkc1GraphicsSettings *s) {
@@ -14,7 +17,7 @@ void Dkc1GraphicsClamp(Dkc1GraphicsSettings *s) {
   s->strength=Clamp(s->strength,0,100); s->softness=Clamp(s->softness,0,100);
   s->shading=Clamp(s->shading,0,100); Dkc1CrtSettingsClamp(&s->crt);
   s->window_scale=Clamp(s->window_scale,1,4); s->fullscreen=!!s->fullscreen;
-  s->aspect=Clamp(s->aspect,0,2); s->edge=Clamp(s->edge,0,3);
+  s->aspect=Clamp(s->aspect,0,3); /* 3: automatic width (kDkc1VideoAspectCustom) */ s->edge=Clamp(s->edge,0,3);
   s->audio_enabled=!!s->audio_enabled; s->volume=Clamp(s->volume,0,100);
   s->music_volume=Clamp(s->music_volume,0,100); s->sfx_volume=Clamp(s->sfx_volume,0,100);
   s->messages=Clamp(s->messages,0,2);

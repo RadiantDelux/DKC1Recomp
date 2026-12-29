@@ -8,8 +8,11 @@ The OpenGL presenter of the Linux and Windows builds (`runner/windows_graphics.c
 presents the frame on OpenGL ES 3.0, so the CRT, CRT-Lottes, CRT-Hyllian and
 reconstruct filters work as on the desktop; if ES 3.0 cannot start, SDL's
 Metal renderer presents without them. It targets iOS 16 or later, landscape
-only, always full screen: the Graphics options have no window scale or full
-screen rows, and applying any option keeps the picture filling the screen.
+only, always full screen: the Graphics options have no window scale, full
+screen or graphics API rows. "Aspect ratio" offers 4:3, 16:9 (398x224) and
+19.5:9 (424x224, the default: 224 x 19.5/9 x 7/8 for SNES 8:7 pixels, the
+shape of iPhones since the X); a screen of another shape shows thin bars.
+Applying any option keeps the chosen shape.
 
 Not in it yet: RetroAchievements (the desktop hosts use libcurl) and an
 MSU-1 folder picker.
