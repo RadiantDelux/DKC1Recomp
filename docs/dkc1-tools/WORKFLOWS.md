@@ -1,8 +1,3 @@
----
-name: dkc1-tools
-description: Working guide to the DKC1Recomp debugging/verification tool suite — builds, hosts, routes, detectors, regression gates, and the code atlas. Use when debugging widescreen/gameplay issues, running evidence captures, or navigating the disassembly knowledge sources.
----
-
 # DKC1Recomp tool suite
 
 This repo is a **static recompilation** of Donkey Kong Country (SNES, USA

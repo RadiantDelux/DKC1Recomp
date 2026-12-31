@@ -1,6 +1,6 @@
 # DKC1Recomp — complete tool reference
 
-Companion to `SKILL.md`. Everything documented here lives in the repo;
+Companion to `WORKFLOWS.md`. Everything documented here lives in the repo;
 paths are repo-relative. `<rom>` = headerless DKC1 USA v1.0.
 
 ## iOS host and cross-platform evidence

@@ -1,7 +1,7 @@
 # Widescreen fix playbook — from symptom to verified fix
 
 The decision guide that ties the whole tool suite together. Tool
-reference: `.claude/skills/dkc1-tools/TOOLS.md`. Architecture:
+reference: `docs/dkc1-tools/TOOLS.md`. Architecture:
 `docs/WIDESCREEN.md`. History/chronicle: `docs/WIDESCREEN_DEBUG_TOOLS.md`
 and `docs/BRINGUP.md`. Registry of every known class:
 `docs/KNOWN_ISSUES.json` — **check it first; most new symptoms are a

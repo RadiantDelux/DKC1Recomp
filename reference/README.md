@@ -5,7 +5,7 @@ physically in one place. **Content here (except this README) is untracked
 and gitignored** — it includes another project's git repository, large
 generated knowledge bases, and extracted-asset build inputs that this
 repo's policy never commits. Treat it as read-only reference; fixes never
-land here (see `.claude/skills/dkc1-tools/SKILL.md`).
+land here (see `docs/dkc1-tools/WORKFLOWS.md`).
 
 ## Layout
 

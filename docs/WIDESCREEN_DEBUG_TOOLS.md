@@ -55,7 +55,7 @@ widescreen capability or change the 40-entrance gate.
 > **This is the historical build-out plan and session chronicle.** For
 > the current symptom-to-fix workflow with the finished tool suite,
 > start at **`docs/WIDESCREEN_PLAYBOOK.md`**; the tool reference is
-> `.claude/skills/dkc1-tools/TOOLS.md`.
+> `docs/dkc1-tools/TOOLS.md`.
 
 Distilled 2026-08-15 from three sources:
 
@@ -1004,7 +1004,7 @@ The Metal presenter now supports DKC2 Reconstruct/CRT and four phosphor profiles
 
 `test_macos_graphics` provides standalone GPU checks for native transfer, all modes/presets, cached repeats, and invalidation by changed pixels/settings/viewport. Build with `cmake --build build/macos --target test_macos_graphics` and run `build/macos/test_macos_graphics runner/macos_graphics.metal [existing-output-dir] [binary-P6-input]`. Optional test-only geometry: `DKC1_TEST_SCALE=1..16` and `DKC1_TEST_PIXEL_ASPECT=1`. It returns 77 when no Metal device is available.
 
-For actual-window QA, combine a separate application bundle identifier with `DKC1_USER_DIR=<absolute existing directory>` to isolate preferences and saves respectively. Startup options are `DKC1_DISPLAY`, `DKC1_UPSCALER`, `DKC1_SCREEN`, `DKC1_CRT_PRESET`, and `DKC1_RECONSTRUCT_MODE/STRENGTH/SOFTNESS/SHADING`; the canonical values are cataloged in `.claude/skills/dkc1-tools/TOOLS.md`. Omitted variables use saved `GraphicsV1` settings. Do not set diagnostic input, snapshot, or output paths in a normal app build. See [graphics port evidence and limits](GRAPHICS_OPTIONS_PORT.md).
+For actual-window QA, combine a separate application bundle identifier with `DKC1_USER_DIR=<absolute existing directory>` to isolate preferences and saves respectively. Startup options are `DKC1_DISPLAY`, `DKC1_UPSCALER`, `DKC1_SCREEN`, `DKC1_CRT_PRESET`, and `DKC1_RECONSTRUCT_MODE/STRENGTH/SOFTNESS/SHADING`; the canonical values are cataloged in `docs/dkc1-tools/TOOLS.md`. Omitted variables use saved `GraphicsV1` settings. Do not set diagnostic input, snapshot, or output paths in a normal app build. See [graphics port evidence and limits](GRAPHICS_OPTIONS_PORT.md).
 
 ## Coral Capers populated wall junction (September 6, 2026)
 

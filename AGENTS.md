@@ -133,8 +133,8 @@ to rewrite old serialized corruption.
 ## Debugging tool suite
 
 Do not build a duplicate diagnostic until the existing suite has been checked.
-Before debugging, read `.claude/skills/dkc1-tools/SKILL.md` and its complete
-`.claude/skills/dkc1-tools/TOOLS.md` catalog. `docs/WIDESCREEN_DEBUG_TOOLS.md`
+Before debugging, read `docs/dkc1-tools/WORKFLOWS.md` and its complete
+`docs/dkc1-tools/TOOLS.md` catalog. `docs/WIDESCREEN_DEBUG_TOOLS.md`
 records implementation status, evidence contracts, schemas, commands, and known
 limitations. If a tool is added or its contract changes, update those catalogs
 in the same change.
@@ -230,7 +230,7 @@ in the same change.
 | `ingest_dkc1_disasm.py` | Regenerate per-bank cfg inputs from the authoritative disassembly pipeline. |
 | `make_dashboard.py` | Regenerate the Markdown/HTML regression dashboard from results and known issues. |
 
-The inventory above is a routing summary; `.claude/skills/dkc1-tools/TOOLS.md`
+The inventory above is a routing summary; `docs/dkc1-tools/TOOLS.md`
 is the canonical command and environment-variable reference. Keep every tool
 default-off unless actively requested, preserve raw evidence, and stop at the
 narrowest tool that can answer the question.
